@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, useCallback, useImperativeHandle, useEffect, useLayoutEffect } from 'react';
+import { useMemo, useRef, useState, useCallback, useImperativeHandle, useEffect, useLayoutEffect, type ReactNode } from 'react';
 import { useVirtualizer, type VirtualItem } from '@tanstack/react-virtual';
 import { useViewStateSlot } from '../../lib/view-state';
 import type { ParsedDiff } from '@/lib/diff-parser';
@@ -7,12 +7,11 @@ import type { SinceViewedInfo } from './since-viewed';
 import { ConfirmDialog } from '../ui/confirm-dialog';
 import { buttonGhost } from '../ui/button-styles';
 import { cn } from '../../lib/cn';
-import { deferReason, getRowCount } from '../../lib/diff-utils';
+import { deferReason, getRowCount, sliceRowCount } from '../../lib/diff-utils';
 import { loadAllHeldBackFiles, useLargeDiff } from '../../lib/large-diff';
 import { DiffContextHeader } from '../layout/diff-context-bar';
 import { GeneralComments } from '../comments/general-comments';
-import { OtherViewThreads, OutsideThreads } from '../comments/outside-threads';
-import { GENERAL_THREAD_FILE_PATH } from '../comments/types';
+import { OtherViewThreads, OutsideThreads, threadsOutside } from '../comments/outside-threads';
 import { useHighlighter, type CodeHighlighter } from '../../hooks/use-highlighter';
 import { type ViewMode, getFilePath } from '../../lib/diff-utils';
 import type { DiffFile } from '@/lib/diff-parser';
@@ -78,9 +77,11 @@ interface DiffViewProps {
   hideWhitespace?: boolean;
   /** Where the measured file heights are kept, so the restored scroll offset lands on the same line. */
   memoryKey?: string;
+  /** Shown after the last file, inside the scrolling area. */
+  footer?: ReactNode;
 }
 
-function estimateFileHeight(file: DiffFile, collapsed: boolean, heldBack: boolean): number {
+function estimateFileHeight(file: DiffFile, collapsed: boolean, heldBack: boolean, split: boolean): number {
   if (collapsed) {
     return FILE_HEADER_HEIGHT;
   }
@@ -90,7 +91,8 @@ function estimateFileHeight(file: DiffFile, collapsed: boolean, heldBack: boolea
   if (file.isBinary || file.hunks.length === 0) {
     return EMPTY_CONTENT_HEIGHT;
   }
-  return FILE_HEADER_HEIGHT + getRowCount(file) * codeLineHeight() + file.hunks.length * HUNK_HEADER_HEIGHT + FILE_BLOCK_PADDING;
+  const rows = split && !file.patchOmitted ? file.hunks.reduce((sum, hunk) => sum + sliceRowCount(hunk.lines, true), 0) : getRowCount(file);
+  return FILE_HEADER_HEIGHT + rows * codeLineHeight() + file.hunks.length * HUNK_HEADER_HEIGHT + FILE_BLOCK_PADDING;
 }
 
 function LargeDiffNotice(props: { files: DiffFile[] }) {
@@ -130,7 +132,7 @@ export function DiffView(props: DiffViewProps) {
     handle, baseRef, canRevert, onRevert,
     threads, otherViewThreads, twin, commentsEnabled, commentActions, onAddThread,
     pendingSelection, onPendingSelectionChange, initialScrollTop = 0, onScrollTopChange, hideWhitespace = false,
-    memoryKey = 'diff',
+    memoryKey = 'diff', footer,
   } = props;
   const measurements = useViewStateSlot<VirtualItem[]>(`${memoryKey}:measurements`);
   const [initialMeasurements] = useState(() => measurements.read([]));
@@ -138,8 +140,7 @@ export function DiffView(props: DiffViewProps) {
   const scrollElementRef = useRef<HTMLElement>(null);
 
   const outsideThreads = useMemo(() => {
-    const paths = new Set(diff.files.map((file) => getFilePath(file)));
-    return threads.filter((thread) => thread.filePath !== GENERAL_THREAD_FILE_PATH && !paths.has(thread.filePath));
+    return threadsOutside(threads, new Set(diff.files.map((file) => getFilePath(file))));
   }, [diff.files, threads]);
 
   const highlighters = useMemo(() => {
@@ -195,7 +196,7 @@ export function DiffView(props: DiffViewProps) {
     getScrollElement: () => scrollElementRef.current,
     estimateSize: (index) => {
       const path = getFilePath(diff.files[index]);
-      return estimateFileHeight(diff.files[index], collapsedFiles.has(path), heldBackPaths.has(path) && !loadedAll && !loadedPaths.has(path));
+      return estimateFileHeight(diff.files[index], collapsedFiles.has(path), heldBackPaths.has(path) && !loadedAll && !loadedPaths.has(path), viewMode === 'split');
     },
     overscan: VIRTUALIZER_OVERSCAN,
   });
@@ -349,50 +350,90 @@ export function DiffView(props: DiffViewProps) {
     );
   }, [pendingThreadScroll, settleScrollToElement]);
 
-  const getTopVisibleFile = useCallback((): string | null => {
+  /** The file card filling most of the viewport: what you're reading, whatever crossed the top last. */
+  const getCurrentFile = useCallback((): string | null => {
     const visibleItems = virtualizer.getVirtualItems();
-    if (visibleItems.length === 0) {
-      return null;
-    }
-
     const scrollEl = scrollElementRef.current;
-    if (!scrollEl) {
+    if (visibleItems.length === 0 || !scrollEl) {
       return null;
     }
-
-    const scrollTop = scrollEl.scrollTop;
+    const top = scrollEl.scrollTop;
+    const bottom = top + scrollEl.clientHeight;
+    let best: VirtualItem | null = null;
+    let bestShown = 0;
     for (const item of visibleItems) {
-      // A focused file sits scroll-mt-4 below the top, leaving the previous file's bottom padding in view
-      if (item.end - FILE_BLOCK_PADDING > scrollTop + 1) {
-        return getFilePath(diff.files[item.index]);
+      const shown = Math.min(item.end - FILE_BLOCK_PADDING, bottom) - Math.max(item.start, top);
+      if (shown > bestShown + 1) {
+        best = item;
+        bestShown = shown;
       }
     }
-
-    return getFilePath(diff.files[visibleItems[0].index]);
+    return getFilePath(diff.files[(best ?? visibleItems[0]).index]);
   }, [virtualizer, diff.files]);
 
   const handleScroll = useCallback(() => {
     if (scrollElementRef.current) {
       onScrollTopChange?.(scrollElementRef.current.scrollTop);
     }
-    if (!onActiveFileChange) {
+    // A file scrolled to on purpose (tree click, J/K, a comment) stays current until you scroll yourself.
+    if (!onActiveFileChange || scrollTargetRef.current) {
       return;
     }
+    const current = getCurrentFile();
+    if (current) {
+      onActiveFileChange(current);
+    }
+  }, [getCurrentFile, onActiveFileChange, onScrollTopChange]);
 
-    const topFile = getTopVisibleFile();
-    if (!topFile) {
+  useEffect(() => {
+    const el = scrollElementRef.current;
+    if (!el) {
       return;
     }
-
-    if (scrollTargetRef.current) {
-      if (topFile === scrollTargetRef.current) {
-        scrollTargetRef.current = null;
+    const release = () => {
+      scrollTargetRef.current = null;
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+        release();
       }
+    };
+    el.addEventListener('wheel', release, { passive: true });
+    el.addEventListener('touchmove', release, { passive: true });
+    el.addEventListener('pointerdown', release);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      el.removeEventListener('wheel', release);
+      el.removeEventListener('touchmove', release);
+      el.removeEventListener('pointerdown', release);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, []);
+
+  const collapsedBefore = useRef(collapsedFiles);
+  useLayoutEffect(() => {
+    const before = collapsedBefore.current;
+    collapsedBefore.current = collapsedFiles;
+    if (before === collapsedFiles) {
       return;
     }
+    const top = virtualizer.scrollOffset ?? 0;
+    const spanning = virtualizer.getVirtualItems().find((entry) => {
+      const path = getFilePath(diff.files[entry.index]);
+      return entry.start < top && entry.end > top && collapsedFiles.has(path) && !before.has(path);
+    });
+    if (!spanning) {
+      return;
+    }
+    virtualizer.scrollToIndex(spanning.index, { align: 'start' });
+  }, [collapsedFiles]);
 
-    onActiveFileChange(topFile);
-  }, [getTopVisibleFile, onActiveFileChange, onScrollTopChange]);
+  // Unified ⇄ split, expanding or collapsing files and resizing move the cards without a scroll event.
+  const totalSize = virtualizer.getTotalSize();
+  useEffect(() => {
+    const frame = requestAnimationFrame(handleScroll);
+    return () => cancelAnimationFrame(frame);
+  }, [viewMode, totalSize, handleScroll]);
 
   const items = virtualizer.getVirtualItems();
   const scrollRestored = useRef(initialScrollTop <= 0);
@@ -445,7 +486,7 @@ export function DiffView(props: DiffViewProps) {
           const filePath = getFilePath(file);
           return (
             <div
-              key={filePath + '-' + virtualItem.index}
+              key={filePath}
               data-index={virtualItem.index}
               ref={virtualizer.measureElement}
               className="px-5 pb-4"
@@ -476,6 +517,7 @@ export function DiffView(props: DiffViewProps) {
           );
         })}
       </div>
+      {footer && <div className="px-5">{footer}</div>}
       </div>
     </main>
   );

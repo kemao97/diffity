@@ -1,8 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import dayjs from 'dayjs';
-import { Skeleton, useElapsed, useLatch } from '../ui/skeleton';
+import { Skeleton, useLatch } from '../ui/skeleton';
 import { SegmentedToggle } from '../ui/segmented-toggle';
 import { buttonGhost } from '../ui/button-styles';
 import { fetchCommit, fetchDiff, parseCommitRef } from '../../lib/api';
@@ -14,12 +14,15 @@ import { Spinner } from '../icons/spinner';
 import { cn } from '../../lib/cn';
 import { getFilePath } from '../../lib/diff-utils';
 import { useCopy } from '../../hooks/use-copy';
-import { useRepoNav } from '../../hooks/use-repo';
-import { gitStatusOptions, useGitHubPr, useGitStatus, useRepoMeta } from '../../hooks/use-repo-state';
+import { repoBase, useRepoNav } from '../../hooks/use-repo';
+import { gitStatusOptions, useDiffPr, useGitHubPr, useGitStatus, useRepoMeta } from '../../hooks/use-repo-state';
+import { closeReview, pullPrComments } from '../../features/pr/pr-checkout';
+import { CheckoutMenu } from '../../features/pr/checkout-menu';
 import { AuthorAvatar } from './commit-list';
-import { PR_LOOKUP_BUDGET, isAllChangesRef, isPrShapedRef, prDiffRef, rangeParts, shortBase, uncommittedTwin } from './ref-menu';
-import { CheckIcon, CopyIcon, GitCompareIcon } from '../ui/icon';
-import { prBaseFor } from '../../lib/pr-ref';
+import { isAllChangesRef, isPrShapedRef, prDiffRef, rangeParts, shortBase, uncommittedTwin } from './ref-menu';
+import { CheckIcon, ChevronDownIcon, CopyIcon, GitCompareIcon, XIcon } from '../ui/icon';
+import { Popover } from '../ui/popover';
+import { CompareForm } from './compare-form';
 import { TaskRoundBar, useShowsRoundBar } from '../../features/tasks/round-bar';
 
 export function useCommitDetails(sha: string | null) {
@@ -109,6 +112,26 @@ function useUncommittedState(): { paths: Set<string> | null; settled: boolean; s
   return { paths, settled: !!paths || filesQuery.isError, signature };
 }
 
+const NO_STATUSES = new Map<string, string>();
+
+/** Uncommitted files by path with their status (added, modified…), from the same query as the paths; empty when clean. */
+export function useUncommittedStatuses(): Map<string, string> {
+  const { data: status } = useGitStatus();
+  const dirty = !!status && status.staged + status.unstaged + status.untracked > 0;
+  const signature = status ? `${status.staged}/${status.unstaged}/${status.untracked}` : '';
+  const { data } = useQuery({
+    ...uncommittedFilesOptions(signature),
+    enabled: dirty,
+    placeholderData: (previous) => previous,
+  });
+  return useMemo(() => {
+    if (!dirty || !data) {
+      return NO_STATUSES;
+    }
+    return new Map(data.files.map((file) => [getFilePath(file), file.status]));
+  }, [dirty, data]);
+}
+
 /** Paths with uncommitted changes: empty when the tree is clean, null while still unknown. */
 export function useUncommittedPaths(): Set<string> | null {
   return useUncommittedState().paths;
@@ -143,31 +166,6 @@ function useUncommittedFiles(): number {
 }
 
 /** The PR view shows commits only, since its comments must sit on lines GitHub has. */
-function PrUncommittedNotice(props: { base: string }) {
-  const { base } = props;
-  const nav = useRepoNav();
-  const files = useUncommittedFiles();
-
-  if (files === 0) {
-    return null;
-  }
-  return (
-    <div className="flex items-center gap-2 h-9 px-3 rounded-lg border border-border bg-bg-secondary text-[13px] text-text-secondary">
-      <span className="w-1.5 h-1.5 rounded-full bg-modified shrink-0" aria-hidden />
-      <span className="min-w-0 flex-1 truncate">
-        {plural(files, 'uncommitted file')} {files === 1 ? 'isn’t' : 'aren’t'} in this pull request yet
-      </span>
-      <button
-        onClick={() => nav.toDiff(base)}
-        className={cn(buttonGhost, 'h-6 px-2 text-xs text-text')}
-        title="Everything on this branch plus your uncommitted changes. Comments there on uncommitted lines can’t be posted to GitHub until you push"
-      >
-        Show them
-      </button>
-    </div>
-  );
-}
-
 /** The checked-out copy of the PR isn't at its latest commit (new pushes, or a rebase), so the diff is old. */
 function PrBehindNotice(props: { pr: PullRequest }) {
   const { pr } = props;
@@ -226,6 +224,68 @@ function PrBehindNotice(props: { pr: PullRequest }) {
   );
 }
 
+function PrViewNotice(props: { pr: PullRequest; diffRef: string }) {
+  const { pr, diffRef } = props;
+  const nav = useRepoNav();
+  const { details: branchPr } = useGitHubPr();
+  const [busy, setBusy] = useState(false);
+  const { data: viewed } = useQuery({
+    queryKey: ['resolve-ref', diffRef],
+    queryFn: () => tauri.resolveRef(nav.repoPath, diffRef),
+    staleTime: 10_000,
+  });
+  const checkedOut = branchPr?.prNumber === pr.number;
+  const shown = viewed?.headSha ?? null;
+  const behind = !!shown && !!pr.headSha && shown !== pr.headSha;
+
+  const update = async () => {
+    setBusy(true);
+    try {
+      const fresh = await tauri.viewPr(nav.repoPath, `#${pr.number}`);
+      queryClient.setQueryData(['viewed-pr', pr.number], fresh);
+      await pullPrComments(nav.repoPath, fresh, diffRef).catch(() => null);
+      queryClient.invalidateQueries();
+      toast.success(`Showing the latest commit of #${pr.number}`);
+    } catch (error) {
+      toast.error(`Could not update #${pr.number}`, { description: tauri.errorMessage(error) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex items-center gap-2 h-9 px-3 rounded-lg border border-border bg-bg-secondary text-[13px] text-text-secondary">
+      <span className={cn('w-1.5 h-1.5 rounded-full shrink-0', behind ? 'bg-deleted' : 'bg-accent')} aria-hidden />
+      <span className="min-w-0 flex-1 truncate" title="Diffity fetched this pull request's commits without switching your branch. Your uncommitted changes and running agents are untouched.">
+        {behind
+          ? <>#{pr.number} has new commits since you opened it. This diff shows <code className="font-mono text-xs text-text">{shown?.slice(0, 7)}</code>.</>
+          : checkedOut
+            ? <>Also checked out here, on {branchPr?.headRef ?? 'its branch'}.</>
+            : <>Read-only. Your branch stays as it is.</>}
+      </span>
+      {behind && (
+        <button onClick={() => void update()} disabled={busy} className={cn(buttonGhost, 'h-6 px-2 text-xs text-text')}>
+          {busy && <Spinner />}
+          Update
+        </button>
+      )}
+      {!checkedOut && (
+        <CheckoutMenu repoPath={nav.repoPath} number={pr.number} stayOn={diffRef} title="Run the code, edit it or let an agent fix comments" />
+      )}
+      {!checkedOut && (
+        <button
+          onClick={() => void closeReview(nav.repoPath, pr.number, () => nav.navigate(`${repoBase(nav.repoPath)}/overview`))}
+          className={cn(buttonGhost, 'h-6 w-6 p-0 justify-center')}
+          title="Close this review. Your comments are kept; open it again any time."
+          aria-label={`Close review of #${pr.number}`}
+        >
+          <XIcon size="xs" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 /**
  * Switches a branch view between all changes (`main`) and commits only (`main...HEAD`) while the tree is dirty.
  * Both modes share one review, so comments and Viewed marks carry over.
@@ -234,43 +294,86 @@ export function ChangesModeSwitch(props: { diffRef: string }) {
   const { diffRef } = props;
   const nav = useRepoNav();
   const files = useUncommittedFiles();
-  const { details, loading: prLoading } = useGitHubPr();
-  const budgetSpent = useElapsed(PR_LOOKUP_BUDGET);
+  const { details } = useGitHubPr();
   const twin = uncommittedTwin(diffRef);
   const including = isAllChangesRef(diffRef);
+  const forPr = !!details && (diffRef === prDiffRef(details) || twin === prDiffRef(details));
 
-  // A PR range shows no switch once its PR is known; while the lookup runs it stays hidden rather than flashing.
-  if (!twin || files === 0 || (details && diffRef === prDiffRef(details)) || (prLoading && !budgetSpent && isPrShapedRef(diffRef))) {
+  if (!twin || files === 0) {
     return null;
   }
   const count = plural(files, 'uncommitted file');
   return (
-    <div className="flex items-center gap-2 shrink-0 text-xs text-text-secondary">
-      <span className="hidden @[640px]/diffbar:inline-flex items-center gap-1.5" title={`${count} ${including ? 'included' : 'not shown'}`}>
-        <span className="w-1.5 h-1.5 rounded-full bg-modified" aria-hidden />
-        {files} uncommitted
-      </span>
-      <SegmentedToggle
-        value={including ? 'all' : 'committed'}
-        onChange={(value) => {
-          if ((value === 'all') !== including) {
-            nav.toDiff(twin);
-          }
-        }}
-        labelClassName="text-xs"
-        options={[
-          { value: 'all', label: 'All changes', title: `Commits on this branch plus ${count}` },
-          { value: 'committed', label: 'Committed only', title: 'Only what is committed, like the pull request will see it. Comments and Viewed marks are shared with All changes' },
-        ]}
-      />
-    </div>
+    <SegmentedToggle
+      value={including ? 'all' : 'committed'}
+      onChange={(value) => {
+        if ((value === 'all') !== including) {
+          nav.toDiff(twin);
+        }
+      }}
+      labelClassName="text-xs"
+      options={[
+        {
+          value: 'all',
+          label: 'All changes',
+          icon: <span className="w-1.5 h-1.5 rounded-full bg-modified" aria-hidden />,
+          title: `Commits on this branch plus ${count}`,
+        },
+        {
+          value: 'committed',
+          label: 'Committed only',
+          title: forPr
+            ? `What the pull request has: ${count} ${files === 1 ? 'isn’t' : 'aren’t'} in it yet. Comments and Viewed marks are shared with All changes`
+            : 'Only what is committed, like the pull request will see it. Comments and Viewed marks are shared with All changes',
+        },
+      ]}
+    />
+  );
+}
+
+/** The base in "since it split from <base>": opens Compare to pick another base for the same branch. */
+function BasePicker(props: { diffRef: string; base: string }) {
+  const { diffRef, base } = props;
+  const nav = useRepoNav();
+  const [open, setOpen] = useState(false);
+  const anchor = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  const allChanges = isAllChangesRef(diffRef);
+  const baseRef = allChanges ? diffRef : diffRef.split('...')[0];
+  const headRef = allChanges ? 'HEAD' : diffRef.split('...')[1] || 'HEAD';
+
+  return (
+    <>
+      <button
+        ref={anchor}
+        onClick={() => setOpen(!open)}
+        title="Compare against another branch"
+        className={cn(
+          'inline-flex items-center gap-0.5 -mx-1 px-1 h-5 rounded font-mono text-text align-middle transition-colors cursor-pointer hover:bg-hover',
+          open && 'bg-hover',
+        )}
+      >
+        {base}
+        <ChevronDownIcon className="w-3 h-3 text-text-secondary" />
+      </button>
+      <Popover open={open} onClose={close} anchorRef={anchor} width={340} className="p-3 overflow-visible">
+        <CompareForm
+          defaultBase={baseRef}
+          defaultHead={headRef}
+          onCompare={(nextBase, nextHead) => {
+            close();
+            nav.toDiff(allChanges && nextHead === 'HEAD' ? nextBase : `${nextBase}...${nextHead}`);
+          }}
+        />
+      </Popover>
+    </>
   );
 }
 
 /** A light header at the top of the diff for a commit or a compared range (not a sticky bar). */
 export function DiffContextHeader(props: { diffRef: string }) {
   const { diffRef } = props;
-  const { details, loading: prLoading } = useGitHubPr();
+  const { details, loading: prLoading, viewing } = useDiffPr(diffRef);
   const { data: status } = useGitStatus();
   const commitSha = parseCommitRef(diffRef);
   const isPr = details !== null && diffRef === prDiffRef(details);
@@ -283,11 +386,13 @@ export function DiffContextHeader(props: { diffRef: string }) {
   if (showsRoundBar) {
     return <TaskRoundBar diffRef={diffRef} />;
   }
+  if (viewing) {
+    return isPr && details ? <PrViewNotice pr={details.pr} diffRef={diffRef} /> : null;
+  }
   if (isPr && details) {
     return (
       <>
         <PrBehindNotice pr={details.pr} />
-        <PrUncommittedNotice base={prBaseFor(details.pr)} />
       </>
     );
   }
@@ -303,7 +408,7 @@ export function DiffContextHeader(props: { diffRef: string }) {
       <span className="truncate">
         {diffRef.includes('..') && !diffRef.includes('...')
           ? <>Every change after <code className="font-mono text-text">{base}</code>, up to <code className="font-mono text-text">{head}</code></>
-          : <>Changes on <code className="font-mono text-text">{head}</code> since it split from <code className="font-mono text-text">{base}</code></>}
+          : <>Changes on <code className="font-mono text-text">{head}</code> since it split from <BasePicker diffRef={diffRef} base={base} /></>}
       </span>
     </div>
   );

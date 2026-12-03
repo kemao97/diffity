@@ -4,6 +4,23 @@ import { create } from 'zustand';
 import * as tauri from '../lib/tauri';
 import { queryClient } from '../lib/query-client';
 import { lastViewLocationFor } from '../lib/repo-locations';
+import { setSidebarCollapsed } from '../lib/ui-store';
+import { viewedPrNumber } from '../lib/pr-ref';
+
+function prOfQuery(search: string): number | null {
+  return Number(new URLSearchParams(search).get('pr')) || null;
+}
+
+function viewedPrOnScreen(): number | null {
+  const [pathname, search = ''] = window.location.hash.slice(1).split('?');
+  if (pathname.endsWith('/tree')) {
+    return prOfQuery(search);
+  }
+  if (pathname.endsWith('/diff')) {
+    return viewedPrNumber(new URLSearchParams(search).get('ref'));
+  }
+  return null;
+}
 
 export function useRepoPath(): string {
   const params = useParams();
@@ -29,16 +46,21 @@ export function useRepoNav() {
     navigate(view ? `${location}${location.includes('?') ? '&' : '?'}view=${view}` : location);
   }, [navigate, repoPath, base]);
 
-  /** Without a path, Files opens where you left it; `line` scrolls a file to that line and marks it. */
+  /** Without a path, Files opens where you left it, with the sidebar showing; `line` scrolls a file to that line and marks it. */
   const toTree = useCallback((path?: string, type?: 'file' | 'dir', line?: number) => {
+    const pr = viewedPrOnScreen();
     if (path === undefined) {
+      setSidebarCollapsed(false);
       const last = lastViewLocationFor(repoPath, 'tree');
-      if (last) {
+      if (last && prOfQuery(last.split('?')[1] ?? '') === pr) {
         navigate(last);
         return;
       }
     }
     const params = new URLSearchParams();
+    if (pr !== null) {
+      params.set('pr', String(pr));
+    }
     if (path) {
       params.set('path', path);
     }

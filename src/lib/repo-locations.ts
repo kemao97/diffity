@@ -3,6 +3,8 @@ import { repoBase } from '../hooks/use-repo';
 
 const LOCATIONS_KEY = 'diffity-repo-locations';
 const VIEW_LOCATIONS_KEY = 'diffity-view-locations';
+const LAST_LOCATION_KEY = 'diffity-last-location';
+const VISITS_KEY = 'diffity-repo-visits';
 const TRANSIENT_PARAMS = ['thread', 'file', 'pr'];
 const caches = new Map<string, DehydratedState>();
 
@@ -37,10 +39,40 @@ export function rememberLocation(repoPath: string, location: string) {
     const all = readLocations();
     all[repoPath] = withoutParams(location, ['pr']);
     localStorage.setItem(LOCATIONS_KEY, JSON.stringify(all));
+    localStorage.setItem(LAST_LOCATION_KEY, JSON.stringify({ repoPath, location: all[repoPath] }));
+    localStorage.setItem(VISITS_KEY, JSON.stringify({ ...readVisits(), [repoPath]: Date.now() }));
   } catch {
     return;
   }
   rememberViewLocation(repoPath, location);
+}
+
+function readVisits(): Record<string, number> {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(VISITS_KEY) ?? '{}');
+    return typeof parsed === 'object' && parsed ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** When a repository's views were last shown (so, roughly, when you left it). */
+export function lastVisitFor(repoPath: string): number | null {
+  const at = readVisits()[repoPath];
+  return typeof at === 'number' ? at : null;
+}
+
+/** The project and view shown last in any window, which launch reopens. */
+export function lastProjectLocation(): { repoPath: string; location: string } | null {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(LAST_LOCATION_KEY) ?? 'null') as { repoPath?: unknown; location?: unknown } | null;
+    if (typeof parsed?.repoPath !== 'string' || typeof parsed.location !== 'string') {
+      return null;
+    }
+    return { repoPath: parsed.repoPath, location: parsed.location };
+  } catch {
+    return null;
+  }
 }
 
 /** Inside a task folder: switching back to its repository (rail, ⌘1–9) returns to the task. */
@@ -102,7 +134,7 @@ export function lastViewLocationFor(repoPath: string, view: RememberedView): str
 let cacheOwner: string | null = null;
 
 /** Queries that are not about one repository; they survive switching (the rail and palettes read them). */
-const GLOBAL_KEYS = new Set(['recent-repos', 'tasks', 'archived-tasks', 'task-storage', 'task-config', 'task-base', 'setting', 'github-auth', 'agents', 'quick-open-roots', 'dir-suggestions', 'pr-inbox', 'recent-remotes']);
+const GLOBAL_KEYS = new Set(['recent-repos', 'tasks', 'archived-tasks', 'task-storage', 'task-config', 'task-base', 'setting', 'github-auth', 'agents', 'quick-open-roots', 'dir-suggestions', 'pr-inbox', 'recent-remotes', 'project-logo']);
 
 /**
  * Query keys are not repository-scoped, so the cache belongs to one repository at a time. Switching parks the

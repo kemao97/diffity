@@ -9,13 +9,15 @@ import { AGENTS, getAgents, useAgents, usableAgents } from './agents';
 export type ModelPurpose = 'review' | 'fix';
 
 export const MODEL_PURPOSES: { value: ModelPurpose; label: string; hint: string }[] = [
-  { value: 'review', label: 'Reviews', hint: 'Ask to review' },
-  { value: 'fix', label: 'Fixes and replies', hint: 'Send comments, Ask on a thread, @mentions' },
+  { value: 'review', label: 'Reviews', hint: 'Review changes' },
+  { value: 'fix', label: 'Fixes, replies and @mentions', hint: 'Send to agent, chat, @mentions' },
 ];
 
 const STALE_MS = 24 * 60 * 60 * 1000;
+const RETRY_FAILED_MS = 60 * 60 * 1000;
 
 const refreshing = new Map<string, Promise<ModelCatalog | null>>();
+const failedAt = new Map<string, number>();
 
 /** A run's agent plus its model and effort; an unset model or effort keeps the agent's own setting. */
 export interface RunPick extends RunModel {
@@ -79,8 +81,13 @@ export function refreshModelCatalog(agentId: string): Promise<ModelCatalog | nul
   const next = tauri
     .agentModels(agentId, true)
     .then((catalog) => {
+      failedAt.delete(agentId);
       queryClient.setQueryData(catalogKey(agentId), catalog);
       return catalog;
+    })
+    .catch((err: unknown) => {
+      failedAt.set(agentId, Date.now());
+      throw err;
     })
     .finally(() => {
       refreshing.delete(agentId);
@@ -90,7 +97,7 @@ export function refreshModelCatalog(agentId: string): Promise<ModelCatalog | nul
 }
 
 function catalogQuery(agentId: string) {
-  return { queryKey: catalogKey(agentId), queryFn: () => tauri.agentModels(agentId), staleTime: Infinity, retry: false };
+  return { queryKey: catalogKey(agentId), queryFn: () => tauri.agentModels(agentId), staleTime: Infinity, gcTime: Infinity, retry: false };
 }
 
 /** Model lists of several agents at once, in the order given. */
@@ -104,6 +111,9 @@ export function useModelCatalog(agentId: string) {
 
   useEffect(() => {
     if (!fetchedAt || Date.now() - Date.parse(fetchedAt) < STALE_MS) {
+      return;
+    }
+    if (Date.now() - (failedAt.get(agentId) ?? 0) < RETRY_FAILED_MS) {
       return;
     }
     void refreshModelCatalog(agentId).catch(() => undefined);
@@ -123,6 +133,44 @@ export function findModel(catalog: ModelCatalog | null | undefined, value: strin
 export function modelProvider(model: ModelChoice): string | null {
   const slash = model.name.indexOf('/');
   return slash > 0 ? model.name.slice(0, slash) : null;
+}
+
+const PROVIDER_NAMES: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  'openai-codex': 'OpenAI Codex',
+  'azure-openai': 'Azure OpenAI',
+  google: 'Google',
+  'google-vertex': 'Vertex AI',
+  'amazon-bedrock': 'Bedrock',
+  openrouter: 'OpenRouter',
+  opencode: 'OpenCode',
+  'github-copilot': 'GitHub Copilot',
+  xai: 'xAI',
+  deepseek: 'DeepSeek',
+  mistral: 'Mistral',
+  groq: 'Groq',
+  cerebras: 'Cerebras',
+  fireworks: 'Fireworks',
+  together: 'Together',
+  huggingface: 'Hugging Face',
+  moonshot: 'Moonshot',
+  zai: 'Z.ai',
+  minimax: 'MiniMax',
+  nvidia: 'NVIDIA',
+  'vercel-ai-gateway': 'Vercel AI Gateway',
+  'llama.cpp': 'llama.cpp',
+  ollama: 'Ollama',
+  lmstudio: 'LM Studio',
+};
+
+/** How a provider id reads in the picker: "OpenAI" for `openai`, else the id with its first letter raised. */
+export function providerLabel(provider: string): string {
+  const known = PROVIDER_NAMES[provider.toLowerCase()];
+  if (known) {
+    return known;
+  }
+  return provider.charAt(0).toUpperCase() + provider.slice(1);
 }
 
 /** A model's name without its provider: "Big Pickle" for "opencode/Big Pickle". */

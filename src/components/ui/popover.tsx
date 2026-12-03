@@ -20,7 +20,8 @@ interface PopoverProps {
 }
 
 interface Position {
-  top: number;
+  top?: number;
+  bottom?: number;
   left: number;
   maxHeight: number;
 }
@@ -38,8 +39,7 @@ function computePosition(anchor: DOMRect, panel: HTMLElement, align: 'start' | '
   if (height <= below || below >= above) {
     return { top: anchor.bottom + GAP, left, maxHeight: below };
   }
-  const fitted = Math.min(height, above);
-  return { top: anchor.top - GAP - fitted, left, maxHeight: above };
+  return { bottom: viewportHeight - anchor.top + GAP, left, maxHeight: above };
 }
 
 export function Popover(props: PopoverProps) {
@@ -82,7 +82,8 @@ export function Popover(props: PopoverProps) {
       return;
     }
     // The path is fixed at dispatch, so a click whose target React removed before this listener ran
-    // (a suggestion that filters itself out on mousedown) still counts as inside.
+    // (a suggestion that filters itself out on mousedown) still counts as inside. Listening in the capture phase
+    // still hears clicks inside dialogs that stop mousedown from bubbling (Settings, so it stays open).
     const handlePointer = (event: MouseEvent) => {
       const path = event.composedPath();
       const inside = (element: Element | null) => !!element && path.includes(element);
@@ -104,13 +105,13 @@ export function Popover(props: PopoverProps) {
     if (panelRef.current) {
       observer.observe(panelRef.current);
     }
-    document.addEventListener('mousedown', handlePointer);
+    document.addEventListener('mousedown', handlePointer, true);
     window.addEventListener('keydown', handleKey, true);
     window.addEventListener('resize', update);
     window.addEventListener('scroll', update, true);
     return () => {
       observer.disconnect();
-      document.removeEventListener('mousedown', handlePointer);
+      document.removeEventListener('mousedown', handlePointer, true);
       window.removeEventListener('keydown', handleKey, true);
       window.removeEventListener('resize', update);
       window.removeEventListener('scroll', update, true);
@@ -127,7 +128,8 @@ export function Popover(props: PopoverProps) {
       role="menu"
       className={cn('fixed z-[60] p-1 overflow-y-auto bg-overlay rounded-lg border border-overlay-border font-sans text-[13px] text-text', className)}
       style={{
-        top: position?.top ?? -9999,
+        top: position ? position.top : -9999,
+        bottom: position?.bottom,
         left: position?.left ?? -9999,
         maxHeight: position?.maxHeight,
         width,
@@ -154,6 +156,7 @@ export function useMenu() {
 interface MenuItemProps {
   icon?: ReactNode;
   label: ReactNode;
+  title?: string;
   hint?: ReactNode;
   checked?: boolean;
   disabled?: boolean;
@@ -161,11 +164,12 @@ interface MenuItemProps {
 }
 
 export function MenuItem(props: MenuItemProps) {
-  const { icon, label, hint, checked, disabled, onSelect } = props;
+  const { icon, label, title, hint, checked, disabled, onSelect } = props;
 
   return (
     <button
       role="menuitem"
+      title={title}
       disabled={disabled}
       onClick={onSelect}
       className="flex items-center gap-2.5 w-full h-8 px-2.5 rounded-md text-left text-[13px] text-text hover:bg-hover transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default disabled:hover:bg-transparent"
@@ -194,7 +198,8 @@ export function ContextMenu(props: { position: { x: number; y: number } | null; 
 
   return (
     <>
-      {position && <span ref={anchorRef} aria-hidden className="fixed w-0 h-0 pointer-events-none" style={{ left: position.x, top: position.y }} />}
+      {/* On the page itself: inside a transformed or contained parent, `fixed` would be relative to that parent. */}
+      {position && createPortal(<span ref={anchorRef} aria-hidden className="fixed w-0 h-0 pointer-events-none" style={{ left: position.x, top: position.y }} />, document.body)}
       <Popover open={position !== null} onClose={onClose} anchorRef={anchorRef} width={width} className={className}>
         {children}
       </Popover>

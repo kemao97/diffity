@@ -3,8 +3,9 @@ import dayjs from 'dayjs';
 import relativeTime from 'dayjs/plugin/relativeTime';
 import type { CommentThread, CommentAuthor, CommentSide, Comment, SubmitOptions } from '../components/comments/types';
 import * as tauri from './tauri';
-import type { DiffFileSummary, PullRequest, Thread, ThreadSnapshot, Comment as BackendComment, TreeEntry } from './types';
+import type { BinarySide, DiffFileSummary, PullRequest, Thread, ThreadSnapshot, Comment as BackendComment, TreeEntry } from './types';
 import { TREE_REF } from './types';
+import { viewedPrNumber } from './pr-ref';
 
 dayjs.extend(relativeTime);
 
@@ -52,6 +53,7 @@ export interface GitHubDetails {
   baseRef: string;
   headRef: string;
   pr: PullRequest;
+  viewing?: boolean;
 }
 
 export interface RepoInfo {
@@ -120,6 +122,10 @@ export function descriptionForRef(ref: string): string {
   if (commit) {
     return `Commit ${commit.slice(0, 7)}`;
   }
+  const pr = viewedPrNumber(ref);
+  if (pr !== null) {
+    return `Pull request #${pr}`;
+  }
   if (ref.includes('..')) {
     const [base, head] = ref.split(/\.{2,3}/);
     return `${shortRefName(base)} → ${shortRefName(head || 'HEAD')}`;
@@ -147,8 +153,8 @@ export function parseGitHubRemote(url: string | null): GitHubRemote | null {
   return { owner: match[1], repo: match[2] };
 }
 
-export async function fetchDiff(hideWhitespace: boolean, ref?: string, showIgnored = false): Promise<ParsedDiff> {
-  const result = await tauri.getDiff(getRepoPath(), ref || 'work', hideWhitespace, showIgnored);
+export async function fetchDiff(hideWhitespace: boolean, ref?: string, showIgnored = false, contextLines?: number): Promise<ParsedDiff> {
+  const result = await tauri.getDiff(getRepoPath(), ref || 'work', hideWhitespace, showIgnored, contextLines);
   const diff = parseDiff(result.patch);
   diff.hiddenFiles = result.hiddenFiles ?? [];
   diff.fingerprint = result.fingerprint;
@@ -180,10 +186,10 @@ export async function fetchDiff(hideWhitespace: boolean, ref?: string, showIgnor
 }
 
 /** The full hunks of a file `fetchDiff` received without them (`patchOmitted`), parsed on its own. */
-export async function fetchFilePatch(file: DiffFile, hideWhitespace: boolean, ref?: string): Promise<DiffFile> {
+export async function fetchFilePatch(file: DiffFile, hideWhitespace: boolean, ref?: string, contextLines?: number): Promise<DiffFile> {
   const path = file.status === 'deleted' ? file.oldPath : file.newPath;
   const oldPath = file.oldPath && file.oldPath !== path && file.oldPath !== '/dev/null' ? file.oldPath : null;
-  const patch = await tauri.getFilePatch(getRepoPath(), ref || 'work', path, oldPath, hideWhitespace);
+  const patch = await tauri.getFilePatch(getRepoPath(), ref || 'work', path, oldPath, hideWhitespace, contextLines);
   const parsed = parseDiff(patch).files[0];
   if (!parsed) {
     return { ...file, patchOmitted: false };
@@ -368,12 +374,29 @@ export function deleteComment(commentId: string): Promise<void> {
   return tauri.deleteComment(commentId);
 }
 
-export function revertFile(filePath: string): Promise<void> {
-  return tauri.revertFile(getRepoPath(), filePath);
+/** `ref` is the view: Unstaged restores the file from the index, keeping staged edits; the others from HEAD. */
+export function revertFile(filePath: string, ref: string): Promise<void> {
+  return tauri.revertFile(getRepoPath(), filePath, ref);
 }
 
 export function revertHunk(patch: string): Promise<void> {
   return tauri.revertHunk(getRepoPath(), patch);
+}
+
+export function stageHunk(patch: string): Promise<void> {
+  return tauri.stageHunk(getRepoPath(), patch);
+}
+
+export function unstageHunk(patch: string): Promise<void> {
+  return tauri.unstageHunk(getRepoPath(), patch);
+}
+
+export function stageFile(filePath: string, oldPath?: string | null): Promise<void> {
+  return tauri.stageFile(getRepoPath(), filePath, oldPath ?? null);
+}
+
+export function unstageFile(filePath: string, oldPath?: string | null): Promise<void> {
+  return tauri.unstageFile(getRepoPath(), filePath, oldPath ?? null);
 }
 
 function splitLines(contents: string): string[] {
@@ -394,6 +417,23 @@ export async function fetchFileVersions(filePath: string, oldPath?: string, ref?
     oldLines: versions.oldContents === null ? null : splitLines(versions.oldContents),
     newLines: versions.newContents === null ? null : splitLines(versions.newContents),
   };
+}
+
+export interface BinaryFileSide {
+  size: number;
+  url: string | null;
+}
+
+/** Size of each side of a binary file, with a data URL for each side of an image. */
+export async function fetchBinaryVersions(filePath: string, oldPath: string | undefined, ref: string | undefined, withData: boolean): Promise<{ old: BinaryFileSide | null; new: BinaryFileSide | null }> {
+  const versions = await tauri.getBinaryVersions(getRepoPath(), ref || 'work', filePath, oldPath ?? null, withData);
+  const toSide = (side: BinarySide | null, path: string): BinaryFileSide | null => {
+    if (!side) {
+      return null;
+    }
+    return { size: side.size, url: side.base64 === null ? null : `data:${mimeTypeFor(path)};base64,${side.base64}` };
+  };
+  return { old: toSide(versions.old, oldPath || filePath), new: toSide(versions.new, filePath) };
 }
 
 export interface PushCommentsResult {
@@ -451,23 +491,31 @@ export interface TreeEntryResponse {
   name: string;
 }
 
-let treeCache: { repoPath: string; entries: Promise<TreeEntry[]> } | null = null;
+let treeCache: { repoPath: string; pr: number | null; entries: Promise<TreeEntry[]> } | null = null;
 
-function loadTree(fresh: boolean): Promise<TreeEntry[]> {
+function loadTree(fresh: boolean, pr: number | null): Promise<TreeEntry[]> {
   const repoPath = getRepoPath();
-  if (!fresh && treeCache && treeCache.repoPath === repoPath) {
+  if (!fresh && treeCache && treeCache.repoPath === repoPath && treeCache.pr === pr) {
     return treeCache.entries;
   }
-  const entries = tauri.listTree(repoPath);
-  treeCache = { repoPath, entries };
+  const entries = tauri.listTree(repoPath, pr);
+  treeCache = { repoPath, pr, entries };
   entries.catch(() => {
     treeCache = null;
   });
   return entries;
 }
 
-export async function fetchTreePaths(): Promise<{ paths: string[]; diffIgnored: string[] }> {
-  const entries = await loadTree(true);
+export async function fetchTreePaths(pr: number | null = null): Promise<{ paths: string[]; diffIgnored: string[]; missing?: boolean }> {
+  const entries = await loadTree(true, pr).catch((error) => {
+    if (pr === null) {
+      throw error;
+    }
+    return null;
+  });
+  if (!entries) {
+    return { paths: [], diffIgnored: [], missing: true };
+  }
   const files = entries.filter((entry) => entry.kind === 'file');
   return {
     paths: files.map((entry) => entry.path),
@@ -479,8 +527,8 @@ export function fetchViewedChanges(sessionId: string, filePath: string, ref: str
   return tauri.viewedChanges(sessionId, filePath, ref);
 }
 
-export async function fetchTreeEntries(dirPath?: string): Promise<{ entries: TreeEntryResponse[] }> {
-  const entries = await loadTree(false);
+export async function fetchTreeEntries(dirPath?: string, pr: number | null = null): Promise<{ entries: TreeEntryResponse[] }> {
+  const entries = await loadTree(false, pr);
   const prefix = dirPath ? `${dirPath}/` : '';
   const result: TreeEntryResponse[] = [];
   for (const entry of entries) {
@@ -521,8 +569,8 @@ export async function fetchTreeFingerprint(): Promise<string> {
   return `${entries.length}:${fingerprint}`;
 }
 
-export async function fetchTreeFileContent(filePath: string): Promise<string[]> {
-  const file = await tauri.readFile(getRepoPath(), filePath);
+export async function fetchTreeFileContent(filePath: string, pr: number | null = null): Promise<string[]> {
+  const file = await tauri.readFile(getRepoPath(), filePath, pr);
   if (file.contents === null) {
     if (file.binary) {
       return ['(binary file)'];
@@ -549,7 +597,7 @@ export function mimeTypeFor(filePath: string): string {
   return MIME_TYPES[ext] ?? 'application/octet-stream';
 }
 
-export async function fetchRawFileUrl(filePath: string): Promise<string> {
-  const data = await tauri.readFileBase64(getRepoPath(), filePath);
+export async function fetchRawFileUrl(filePath: string, pr: number | null = null): Promise<string> {
+  const data = await tauri.readFileBase64(getRepoPath(), filePath, pr);
   return `data:${mimeTypeFor(filePath)};base64,${data}`;
 }

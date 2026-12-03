@@ -84,6 +84,44 @@ impl Http {
     }
 }
 
+impl Http {
+    /// Whether the signed-in user has starred `owner/repo` (204 starred, 404 not).
+    pub async fn is_starred(&self, token: &str, repo: &str) -> Result<bool> {
+        let resp = self
+            .client
+            .get(format!("{API_URL}/user/starred/{repo}"))
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|e| AppError::new("network", e.to_string()))?;
+        match resp.status() {
+            StatusCode::NO_CONTENT => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            StatusCode::UNAUTHORIZED => Err(AppError::new("unauthorized", "GitHub rejected the token")),
+            status => Err(AppError::new("github", format!("GitHub returned {status}"))),
+        }
+    }
+
+    /// Stars `owner/repo` for the signed-in user.
+    pub async fn star(&self, token: &str, repo: &str) -> Result<()> {
+        let resp = self
+            .client
+            .put(format!("{API_URL}/user/starred/{repo}"))
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .header("Content-Length", "0")
+            .send()
+            .await
+            .map_err(|e| AppError::new("network", e.to_string()))?;
+        match resp.status() {
+            status if status.is_success() => Ok(()),
+            StatusCode::UNAUTHORIZED => Err(AppError::new("unauthorized", "GitHub rejected the token")),
+            status => Err(AppError::new("github", format!("GitHub returned {status}"))),
+        }
+    }
+}
+
 impl Default for Http {
     fn default() -> Self {
         Self::new()
@@ -153,6 +191,8 @@ pub struct Actor {
 #[serde(rename_all = "camelCase")]
 pub struct RepoRef {
     pub name_with_owner: String,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -191,6 +231,8 @@ pub struct PrNode {
     pub changed_files: Option<u32>,
     #[serde(default)]
     pub is_cross_repository: Option<bool>,
+    #[serde(default)]
+    pub maintainer_can_modify: Option<bool>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -265,8 +307,8 @@ impl PrNode {
 
 pub fn pr_fields() -> &'static str {
     "id number title url state isDraft author{login} baseRefName headRefName headRefOid reviewDecision body \
-     headRepository{nameWithOwner} commits(last:1){nodes{commit{statusCheckRollup{state}}}} \
-     createdAt updatedAt additions deletions changedFiles isCrossRepository reviewThreads(first:1){totalCount}"
+     headRepository{nameWithOwner url} commits(last:1){nodes{commit{statusCheckRollup{state}}}} \
+     createdAt updatedAt additions deletions changedFiles isCrossRepository maintainerCanModify reviewThreads(first:1){totalCount}"
 }
 
 pub fn find_pr_query() -> String {

@@ -15,6 +15,7 @@ import { SettingsDialog } from './features/settings/settings-dialog';
 import { QuickOpen, useQuickOpenShortcut } from './features/palette/quick-open';
 import { ShortcutsSheet } from './components/layout/shortcuts-sheet';
 import { TopProgress, hideStaticSplash } from './components/layout/skeleton';
+import { WindowControls } from './components/layout/window-controls';
 import { closeShortcuts, openSettings, openShortcuts, useUi } from './lib/ui-store';
 import { useCheckForUpdatesMenu, useUpdateChecks } from './features/updates/use-update-checks';
 import { FindHost } from './features/find/find-bar';
@@ -22,6 +23,9 @@ import { WhatsNewDialog } from './features/whats-new/whats-new-dialog';
 import { useWhatsNew } from './features/whats-new/use-whats-new';
 import { useOpenLinks } from './features/open-links/use-open-links';
 import { useTaskEvents } from './features/tasks/tasks';
+import { usePanel } from './features/claude/panel-store';
+import { usePanelWidths } from './hooks/use-resizable-width';
+import { SIDE_PANEL_WIDTH } from './components/layout/side-panel';
 
 function isTyping(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
@@ -88,7 +92,12 @@ function QuickOpenHost() {
   return <QuickOpen />;
 }
 
+
 export function App() {
+  const panelOpen = usePanel((state) => state.open);
+  const commentsOpen = useUi((state) => state.commentsOpen);
+  // Toasts sit beside the chat or comments panel, not over it, at whatever width it's dragged to.
+  const sidePanelWidth = usePanelWidths((state) => state[SIDE_PANEL_WIDTH.storageKey]) ?? SIDE_PANEL_WIDTH.defaultWidth;
   useExternalLinks();
   useTaskEvents();
   useGlobalShortcuts();
@@ -123,9 +132,10 @@ export function App() {
         <OpenLinksHost />
       </HashRouter>
       <TopProgress />
+      <WindowControls />
       <Toaster
         position="bottom-right"
-        offset={{ bottom: 40, right: 16 }}
+        offset={{ bottom: 40, right: panelOpen || commentsOpen ? sidePanelWidth + 16 : 16 }}
         gap={8}
         swipeDirections={['right']}
         toastOptions={{
@@ -140,7 +150,7 @@ export function App() {
             padding: '10px 12px',
           },
           classNames: {
-            description: '!text-text-secondary !text-xs',
+            description: '!text-text-secondary !text-xs whitespace-pre-line break-words max-h-32 overflow-y-auto',
             actionButton: '!bg-raised !text-text !border !border-control-border hover:!bg-control-hover !h-6 !px-2 !rounded-md !text-xs !font-medium',
             cancelButton: '!bg-transparent !text-text-secondary !border !border-transparent hover:!bg-control-hover !h-6 !px-2 !rounded-md !text-xs !font-medium',
           },

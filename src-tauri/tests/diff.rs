@@ -182,6 +182,15 @@ fn binary_files_are_flagged() {
     assert!(file(&res, "untracked.bin").binary);
     let v = diff::get_file_versions(&repo.path, "work", "img.bin", None).unwrap();
     assert!(v.old_contents.is_none() && v.new_contents.is_none());
+
+    let b = diff::get_binary_versions(&repo.path, "work", "img.bin", None, true).unwrap();
+    let old = b.old.unwrap();
+    let new = b.new.unwrap();
+    assert_eq!((old.size, new.size), (6, 4));
+    assert_eq!(new.base64.as_deref(), Some("AAkJCQ=="));
+    let sizes_only = diff::get_binary_versions(&repo.path, "work", "untracked.bin", None, false).unwrap();
+    assert!(sizes_only.old.is_none());
+    assert!(sizes_only.new.unwrap().base64.is_none());
 }
 
 #[test]
@@ -292,6 +301,139 @@ fn revert_file_variants() {
     assert_eq!(diff::revert_file(&repo.path, "../x").unwrap_err().code, "invalid");
 }
 
+/// The shape the UI sends: `---`/`+++` headers and one hunk, no `diff --git` line.
+fn ui_hunk_patch(file_patch: &str, hunk: usize) -> String {
+    let header_start = file_patch.find("\n--- ").expect("--- header") + 1;
+    let first_hunk = file_patch.find("\n@@").expect("hunk") + 1;
+    let starts: Vec<usize> = file_patch.match_indices("\n@@").map(|(i, _)| i + 1).collect();
+    let start = starts[hunk];
+    let end = starts.get(hunk + 1).copied().unwrap_or(file_patch.len());
+    format!("{}{}", &file_patch[header_start..first_hunk], &file_patch[start..end])
+}
+
+fn forty_lines(repo: &Repo) -> Vec<String> {
+    let lines: Vec<String> = (1..=40).map(|i| format!("line {i}")).collect();
+    repo.write("f.txt", &(lines.join("\n") + "\n"));
+    repo.commit("init");
+    let mut changed = lines.clone();
+    changed[1] = "CHANGED 2".into();
+    changed[35] = "CHANGED 36".into();
+    repo.write("f.txt", &(changed.join("\n") + "\n"));
+    changed
+}
+
+#[test]
+fn stage_hunk_stages_only_that_hunk() {
+    let repo = Repo::empty();
+    forty_lines(&repo);
+    let res = diff::get_diff(&repo.path, "unstaged", false).unwrap();
+    diff::stage_hunk(&repo.path, &ui_hunk_patch(&file_patch(&res.patch, "f.txt"), 0)).unwrap();
+
+    let cached = repo.git(&["diff", "--cached"]);
+    assert!(cached.contains("+CHANGED 2"));
+    assert!(!cached.contains("CHANGED 36"));
+    let unstaged = repo.git(&["diff"]);
+    assert!(unstaged.contains("+CHANGED 36"));
+    assert!(!unstaged.contains("CHANGED 2"));
+    assert!(repo.read("f.txt").contains("CHANGED 2"));
+}
+
+#[test]
+fn stage_hunk_adds_a_new_file() {
+    let repo = Repo::with_commit();
+    repo.write("new.txt", "one\ntwo\n");
+    diff::stage_hunk(&repo.path, "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n").unwrap();
+    assert_eq!(repo.git(&["status", "--porcelain"]), "A  new.txt");
+}
+
+#[test]
+fn unstage_hunk_keeps_the_working_tree() {
+    let repo = Repo::empty();
+    forty_lines(&repo);
+    repo.git(&["add", "f.txt"]);
+    let res = diff::get_diff(&repo.path, "staged", false).unwrap();
+    diff::unstage_hunk(&repo.path, &ui_hunk_patch(&file_patch(&res.patch, "f.txt"), 1)).unwrap();
+
+    let cached = repo.git(&["diff", "--cached"]);
+    assert!(cached.contains("+CHANGED 2"));
+    assert!(!cached.contains("CHANGED 36"));
+    assert!(repo.git(&["diff"]).contains("+CHANGED 36"));
+    let now = repo.read("f.txt");
+    assert!(now.contains("CHANGED 2") && now.contains("CHANGED 36"));
+}
+
+#[test]
+fn discarding_unstaged_changes_keeps_staged_ones() {
+    let repo = Repo::with_commit();
+    repo.write("README.md", "staged\n");
+    repo.git(&["add", "README.md"]);
+    repo.write("README.md", "staged and more\n");
+    repo.write("untracked.txt", "u\n");
+
+    diff::revert_file_for(&repo.path, "README.md", "unstaged").unwrap();
+    assert_eq!(repo.read("README.md"), "staged\n");
+    assert!(repo.git(&["diff", "--cached"]).contains("+staged"));
+    assert!(repo.git(&["diff"]).is_empty());
+
+    diff::revert_file_for(&repo.path, "untracked.txt", "unstaged").unwrap();
+    assert!(!repo.path.join("untracked.txt").exists());
+
+    assert_eq!(diff::revert_file_for(&repo.path, "README.md", "staged").unwrap_err().code, "invalid");
+    diff::revert_file_for(&repo.path, "README.md", "work").unwrap();
+    assert_eq!(repo.read("README.md"), "hello\n");
+    assert!(repo.git(&["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn discarding_an_unstaged_hunk_keeps_staged_lines() {
+    let repo = Repo::empty();
+    let changed = forty_lines(&repo);
+    repo.git(&["add", "f.txt"]);
+    let mut more = changed.clone();
+    more[1] = "MORE 2".into();
+    repo.write("f.txt", &(more.join("\n") + "\n"));
+
+    let res = diff::get_diff(&repo.path, "unstaged", false).unwrap();
+    diff::revert_hunk(&repo.path, &ui_hunk_patch(&file_patch(&res.patch, "f.txt"), 0)).unwrap();
+    assert_eq!(repo.read("f.txt"), changed.join("\n") + "\n");
+    assert!(repo.git(&["diff", "--cached"]).contains("+CHANGED 36"));
+}
+
+#[test]
+fn stage_and_unstage_whole_files() {
+    let repo = Repo::with_commit();
+    repo.write("README.md", "changed\n");
+    repo.write("new.txt", "n\n");
+    std::fs::remove_file(repo.path.join("src/lib.rs")).unwrap();
+
+    diff::stage_file(&repo.path, &["README.md"]).unwrap();
+    diff::stage_file(&repo.path, &["new.txt"]).unwrap();
+    diff::stage_file(&repo.path, &["src/lib.rs"]).unwrap();
+    assert_eq!(repo.git(&["diff", "--cached", "--name-status"]), "M\tREADME.md\nA\tnew.txt\nD\tsrc/lib.rs");
+
+    diff::unstage_file(&repo.path, &["README.md", "new.txt", "src/lib.rs"]).unwrap();
+    assert!(repo.git(&["diff", "--cached"]).is_empty());
+    assert_eq!(repo.read("README.md"), "changed\n");
+    assert!(repo.path.join("new.txt").exists());
+    assert_eq!(diff::stage_file(&repo.path, &["../x"]).unwrap_err().code, "invalid");
+}
+
+#[test]
+fn rename_stages_with_its_old_path_and_unstages_before_first_commit() {
+    let repo = Repo::with_commit();
+    repo.git(&["mv", "README.md", "README2.md"]);
+    repo.git(&["reset", "-q"]);
+    diff::stage_file(&repo.path, &["README2.md", "README.md"]).unwrap();
+    assert!(repo.git(&["diff", "--cached", "-M", "--name-status"]).starts_with("R"));
+    diff::stage_file(&repo.path, &["README2.md", "README.md"]).unwrap();
+
+    let empty = Repo::empty();
+    empty.write("a.txt", "a\n");
+    diff::stage_file(&empty.path, &["a.txt"]).unwrap();
+    diff::unstage_file(&empty.path, &["a.txt"]).unwrap();
+    assert_eq!(empty.git(&["status", "--porcelain"]), "?? a.txt");
+}
+
 #[test]
 fn old_line_counts_cover_every_old_side_file() {
     let repo = Repo::with_commit();
@@ -351,7 +493,7 @@ fn untracked_patches_match_git_no_index() {
             .unwrap();
         let expected = String::from_utf8_lossy(&out.stdout).into_owned();
         assert_eq!(without_index_lines(&file_patch(&res.patch, name)), without_index_lines(&expected), "{name}");
-        assert_eq!(without_index_lines(&diff::get_file_patch(&repo.path, "work", name, None, false).unwrap()), without_index_lines(&expected), "{name}");
+        assert_eq!(without_index_lines(&diff::get_file_patch(&repo.path, "work", name, None, false, diff::DEFAULT_CONTEXT_LINES).unwrap()), without_index_lines(&expected), "{name}");
     }
     assert_eq!(file(&res, "multi.txt").additions, 3);
 }
@@ -372,9 +514,9 @@ fn large_file_patches_are_withheld_and_fetched_per_file() {
     assert!(res.patch.contains("diff --git a/big.txt b/big.txt"));
     assert!(!res.patch.contains("changed 5"));
     assert!(res.patch.contains("+b"));
-    let full = diff::get_file_patch(&repo.path, "work", "big.txt", None, false).unwrap();
+    let full = diff::get_file_patch(&repo.path, "work", "big.txt", None, false, diff::DEFAULT_CONTEXT_LINES).unwrap();
     assert!(full.contains("+changed 199"));
-    let untracked = diff::get_file_patch(&repo.path, "work", "new big.txt", None, false).unwrap();
+    let untracked = diff::get_file_patch(&repo.path, "work", "new big.txt", None, false, diff::DEFAULT_CONTEXT_LINES).unwrap();
     assert!(untracked.contains("+new 199"));
     let full_res = diff::get_diff(&repo.path, "work", false).unwrap();
     assert!(full_res.files.iter().all(|f| !f.patch_omitted));
@@ -518,4 +660,57 @@ fn only_ranges_ending_at_head_are_editable() {
     assert!(diff::get_diff(&repo.path, "main...HEAD", false).unwrap().resolved.can_edit);
     assert!(diff::get_diff(&repo.path, &format!("main...{feature}"), false).unwrap().resolved.can_edit);
     assert!(!diff::get_diff(&repo.path, "feature...main", false).unwrap().resolved.can_edit);
+}
+
+#[test]
+fn in_checkout_covers_head_and_its_history_only() {
+    let repo = Repo::with_commit();
+    repo.write("a.txt", "one\n");
+    let old = repo.commit("old");
+    repo.write("a.txt", "two\n");
+    let head = repo.commit("head");
+    repo.git(&["checkout", "-q", "-b", "side", &old]);
+    repo.write("b.txt", "side\n");
+    let side = repo.commit("side");
+    repo.git(&["checkout", "-q", "-"]);
+    let range = |sha: &str| format!("{sha}~1..{sha}");
+    assert!(diff::in_checkout(&repo.path, &range(&head)).unwrap());
+    assert!(diff::in_checkout(&repo.path, &range(&old)).unwrap());
+    assert!(!diff::in_checkout(&repo.path, &range(&side)).unwrap());
+}
+
+#[test]
+fn diff_is_empty_sees_changes_new_files_and_gone_refs() {
+    let repo = Repo::with_commit();
+    assert!(diff::diff_is_empty(&repo.path, "work").unwrap());
+    repo.write("new.txt", "hi\n");
+    assert!(!diff::diff_is_empty(&repo.path, "work").unwrap());
+    let head = repo.commit("add new");
+    assert!(diff::diff_is_empty(&repo.path, "work").unwrap());
+    assert!(!diff::diff_is_empty(&repo.path, &format!("{head}~1..{head}")).unwrap());
+    assert!(diff::diff_is_empty(&repo.path, "no-such-branch...HEAD").is_err());
+}
+
+#[test]
+fn context_lines_widen_hunks() {
+    let repo = Repo::with_commit();
+    let base: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+    repo.write("ctx.txt", &base);
+    repo.commit("base");
+    repo.write("ctx.txt", &base.replace("line 15\n", "changed 15\n"));
+    let narrow = diff::get_diff(&repo.path, "work", false).unwrap();
+    assert!(narrow.patch.contains("@@ -12,7 +12,7 @@"));
+    let wide = diff::get_diff_with(
+        &repo.path,
+        "work",
+        &diff::DiffOptions {
+            context_lines: 10,
+            ..diff::DiffOptions::new(false)
+        },
+    )
+    .unwrap();
+    assert!(wide.patch.contains("@@ -5,21 +5,21 @@"));
+    assert_eq!(file(&wide, "ctx.txt").additions, 1);
+    let single = diff::get_file_patch(&repo.path, "work", "ctx.txt", None, false, 0).unwrap();
+    assert!(single.contains("@@ -14,3 +14,3 @@"));
 }

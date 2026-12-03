@@ -1,8 +1,8 @@
 @import 'tailwindcss';
 
 @theme {
-  --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
-  --font-mono: 'Geist Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: var(--font-geist);
+  --font-mono: var(--font-geist-mono);
 
   --color-bg: #ffffff;
   --color-panel: #fafafa;
@@ -51,4 +51,21 @@
   html {
     scroll-behavior: auto;
   }
+}
+
+/* Mac copy by default; base.astro marks Linux visitors before the page paints. */
+.os-mac {
+  display: contents;
+}
+
+.os-linux {
+  display: none;
+}
+
+:root[data-os='linux'] .os-mac {
+  display: none;
+}
+
+:root[data-os='linux'] .os-linux {
+  display: contents;
 }

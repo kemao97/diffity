@@ -1,12 +1,14 @@
-import { useState, type ReactNode } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { ChevronRightIcon, EllipsisIcon } from './icon';
-import { ContextMenu, MenuItem, Popover, useMenu } from './popover';
+import { ContextMenu, MenuItem, MenuSeparator, Popover, useMenu } from './popover';
 import { Skeleton } from './skeleton';
 
 export const ROW_GRID = 'grid grid-cols-[20px_minmax(0,1fr)_auto_28px] items-center gap-3';
 
 export interface RowAction {
   label: string;
+  title?: string;
+  separated?: boolean;
   icon?: ReactNode;
   onSelect: () => void;
 }
@@ -21,23 +23,26 @@ interface ListRowProps {
   tooltip?: string;
 }
 
-/** One row layout for every list on Home: the whole row opens the item; secondary actions live behind ⋯ / right-click. */
+/** One row layout for every list on Home: the whole row opens the item (›); secondary actions live behind ⋯ / right-click. */
 export function ListRow(props: ListRowProps) {
   const { icon, title, meta, stats, onClick, actions = [], tooltip } = props;
   const menu = useMenu();
   const [contextAt, setContextAt] = useState<{ x: number; y: number } | null>(null);
   const hasActions = actions.length > 0;
 
-  const renderItems = (close: () => void) => actions.map((action) => (
-    <MenuItem
-      key={action.label}
-      icon={action.icon}
-      label={action.label}
-      onSelect={() => {
-        close();
-        action.onSelect();
-      }}
-    />
+  const renderItems = (close: () => void) => actions.map((action, index) => (
+    <Fragment key={action.label}>
+      {action.separated && index > 0 && <MenuSeparator />}
+      <MenuItem
+        icon={action.icon}
+        label={action.label}
+        title={action.title}
+        onSelect={() => {
+          close();
+          action.onSelect();
+        }}
+      />
+    </Fragment>
   ));
 
   return (
@@ -59,7 +64,7 @@ export function ListRow(props: ListRowProps) {
           setContextAt({ x: event.clientX, y: event.clientY });
         }}
         title={tooltip}
-        className={`${ROW_GRID} w-full min-h-[52px] px-3 py-1.5 rounded-lg text-left hover:bg-hover focus-visible:bg-hover outline-none transition-colors cursor-pointer`}
+        className={`${ROW_GRID} w-full min-h-[52px] px-3 py-1.5 rounded-lg text-left hover:bg-hover focus-visible:bg-hover outline-none transition-colors cursor-pointer ${contextAt ? 'bg-hover' : ''}`}
       >
         <span className="flex justify-center text-text-secondary">{icon}</span>
         <span className="min-w-0">
@@ -67,9 +72,8 @@ export function ListRow(props: ListRowProps) {
           {meta && <span className="flex items-center gap-1.5 min-w-0 text-xs leading-5 text-text-muted">{meta}</span>}
         </span>
         <span className="flex justify-end">{stats}</span>
-        <span className="relative flex items-center justify-center w-7 h-7">
-          <ChevronRightIcon size="sm" className={`text-text-muted group-hover:text-text-secondary transition-colors ${hasActions ? 'group-hover:opacity-0' : ''}`} />
-          {hasActions && (
+        <span className="flex items-center justify-center w-7 h-7">
+          {hasActions ? (
             <button
               ref={menu.anchorRef}
               onClick={(event) => {
@@ -77,12 +81,16 @@ export function ListRow(props: ListRowProps) {
                 menu.toggle();
               }}
               onKeyDown={(event) => event.stopPropagation()}
-              className="absolute inset-0 inline-flex items-center justify-center rounded-md text-text-secondary hover:text-text hover:bg-active opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer"
+              className={`inline-flex items-center justify-center w-7 h-7 rounded-md hover:text-text hover:bg-active transition-colors cursor-pointer ${menu.open ? 'text-text bg-active' : 'text-text-muted group-hover:text-text-secondary'}`}
               title="More actions"
               aria-label="More actions"
+              aria-haspopup="menu"
+              aria-expanded={menu.open}
             >
               <EllipsisIcon size="md" />
             </button>
+          ) : (
+            <ChevronRightIcon size="sm" className="text-text-muted group-hover:text-text-secondary transition-colors" />
           )}
         </span>
       </div>

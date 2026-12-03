@@ -11,25 +11,29 @@ import type { Task } from '../../lib/types';
 import { buttonGhost, buttonOutline, buttonPrimary } from '../../components/ui/button-styles';
 import { ListRow, type RowAction } from '../../components/ui/list-row';
 import { Panel } from '../../components/ui/panel';
-import { AlertCircleIcon, ExternalLinkIcon, SparkleIcon, PlayIcon, PlusIcon, TrashIcon, UndoIcon } from '../../components/ui/icon';
+import { AlertCircleIcon, ExternalLinkIcon, GitPullRequestIcon, SparkleIcon, PlayIcon, PlusIcon, TrashIcon, UndoIcon } from '../../components/ui/icon';
 import { ConfirmDialog } from '../../components/ui/confirm-dialog';
 import { formatRelativeTime } from '../../components/comments/comment-bubble';
 import { shortPath } from '../welcome/recent-repos';
-import { useRunActivity } from '../claude/run-activity';
+import { latestActivity, useRunActivity } from '../claude/run-activity';
 import { openNewTask } from './new-task-store';
 import { TaskStatusIcon } from './task-status';
 import { openTask } from './task-menu';
+import { requestShipMenu } from './ship-menu';
 import { latestStep } from './task-run-bar';
 import {
   archiveMessage,
   archiveTask,
   cleanUpMerged,
   isBusy,
+  isPrTask,
+  isReadyToShip,
   restoreTask,
   runTask,
   sortTasks,
   useArchiveCommand,
   statusLabel,
+  taskTitle,
   TASKS_KEY,
   useRepoTasks,
   useSetupLog,
@@ -103,17 +107,21 @@ function ArchivedRows(props: { archived: Task[] }) {
 
   return (
     <>
-      {archived.map((task) => (
-        <ListRow
-          key={task.id}
-          icon={<TaskStatusIcon status={task.mergedAt ? 'merged' : 'idle'} />}
-          title={<span className="text-text-secondary">{task.title}</span>}
-          meta={<span className="truncate">Archived {formatRelativeTime(task.archivedAt ?? task.updatedAt)}</span>}
-          onClick={() => void restoreTask(task)}
-          tooltip="Restore: recreate the folder from its branch"
-          stats={<span className="inline-flex items-center gap-1 text-xs text-text-muted"><UndoIcon size="xs" />Restore</span>}
-        />
-      ))}
+      {archived.map((task) => {
+        const worktree = isPrTask(task);
+        const action = worktree ? 'Reopen' : 'Restore';
+        return (
+          <ListRow
+            key={task.id}
+            icon={<TaskStatusIcon status={task.mergedAt ? 'merged' : 'idle'} />}
+            title={<span className="text-text-secondary">{taskTitle(task)}</span>}
+            meta={<span className="truncate">{worktree ? 'Worktree removed' : 'Archived'} {formatRelativeTime(task.archivedAt ?? task.updatedAt)}</span>}
+            onClick={() => void restoreTask(task)}
+            tooltip={worktree ? 'Reopen the worktree with your comments and unpushed edits' : 'Restore: recreate the folder from its branch'}
+            stats={<span className="inline-flex items-center gap-1 text-xs text-text-muted"><UndoIcon size="xs" />{action}</span>}
+          />
+        );
+      })}
     </>
   );
 }
@@ -141,17 +149,18 @@ function ArchivedOnly(props: { repoPath: string }) {
 export function TaskSections(props: { repoPath: string; checkoutRow?: ReactNode }) {
   const { repoPath, checkoutRow } = props;
   const navigate = useNavigate();
-  const tasks = useRepoTasks(repoPath);
+  const repoTasks = useRepoTasks(repoPath);
+  const tasks = repoTasks.filter((task) => !isPrTask(task));
   const statuses = useTaskStatuses(tasks);
   const setupLines = useSetupLog((state) => state.lines);
-  const activity = useRunActivity((state) => state.byRepo);
+  const byRun = useRunActivity((state) => state.byRun);
   const [confirming, setConfirming] = useState<Task | null>(null);
   const [cleaningUp, setCleaningUp] = useState(false);
   const [doneOpen, setDoneOpen] = useViewState('home:tasks-done-open', false);
-  const parent = tasks[0]?.repoPath ?? null;
+  const parent = repoTasks[0]?.repoPath ?? null;
   const archived = useArchived(parent ?? repoPath);
   const archiveCommand = useArchiveCommand(parent);
-  const watchPrs = tasks.some((task) => task.prNumber && !task.mergedAt);
+  const watchPrs = repoTasks.some((task) => task.prNumber && !task.mergedAt);
 
   useEffect(() => {
     if (!parent || !watchPrs) {
@@ -167,7 +176,8 @@ export function TaskSections(props: { repoPath: string; checkoutRow?: ReactNode 
   const sorted = sortTasks(tasks, statuses);
   const needs = sorted.filter((task) => NEEDS_YOU.includes(statusOf(task)));
   const running = sorted.filter((task) => RUNNING.includes(statusOf(task)));
-  const done = sorted.filter((task) => !NEEDS_YOU.includes(statusOf(task)) && !RUNNING.includes(statusOf(task)));
+  const toShip = sorted.filter((task) => isReadyToShip(task, statusOf(task)));
+  const done = sorted.filter((task) => !NEEDS_YOU.includes(statusOf(task)) && !RUNNING.includes(statusOf(task)) && !toShip.includes(task));
   const merged = done.filter((task) => task.mergedAt);
   const prOpen = done.filter((task) => task.prNumber && !task.mergedAt).length;
   const reviewed = done.length - merged.length - prOpen;
@@ -178,7 +188,7 @@ export function TaskSections(props: { repoPath: string; checkoutRow?: ReactNode 
     archived.length > 0 ? `${archived.length} archived` : null,
   ].filter(Boolean).join(' · ');
   const foldCount = done.length + archived.length;
-  const hasAbove = needs.length > 0 || !!checkoutRow || running.length > 0;
+  const hasAbove = needs.length > 0 || !!checkoutRow || running.length > 0 || toShip.length > 0;
 
   const menuFor = (task: Task, status: TaskStatus): RowAction[] => {
     if (isBusy(status)) {
@@ -195,6 +205,10 @@ export function TaskSections(props: { repoPath: string; checkoutRow?: ReactNode 
     return actions;
   };
   const open = (task: Task) => void openTask(task, navigate);
+  const ship = (task: Task) => {
+    requestShipMenu(task.id);
+    open(task);
+  };
   const needsButton = (task: Task, status: TaskStatus) => {
     if (status === 'failed') {
       return <RowButton label={<><PlayIcon size="xs" />Run again</>} onClick={() => void runTask(task)} />;
@@ -211,7 +225,7 @@ export function TaskSections(props: { repoPath: string; checkoutRow?: ReactNode 
     if (status === 'queued') {
       return 'Queued until another task finishes';
     }
-    const live = activity[task.path];
+    const live = latestActivity(byRun, task.path);
     return (live && live.outcome === 'running' ? latestStep(live.items) : null) ?? 'Working';
   };
   const time = (task: Task) => <span className="text-xs text-text-muted tabular-nums whitespace-nowrap">{formatRelativeTime(task.updatedAt)}</span>;
@@ -257,6 +271,24 @@ export function TaskSections(props: { repoPath: string; checkoutRow?: ReactNode 
                 />
               );
             })}
+          </ul>
+        </Panel>
+      )}
+      {toShip.length > 0 && (
+        <Panel title="Ready to ship" icon={<GitPullRequestIcon size="sm" />} count={toShip.length}>
+          <ul>
+            {toShip.map((task) => (
+              <ListRow
+                key={task.id}
+                icon={<TaskStatusIcon status="idle" />}
+                title={task.title}
+                meta={<span className="truncate">{`Reviewed · ${rounds(task.rounds)}`}</span>}
+                stats={<span className="flex items-center gap-3">{time(task)}<RowButton label="Ship…" onClick={() => ship(task)} /></span>}
+                tooltip={`${task.title}\n${shortPath(task.path)}`}
+                onClick={() => open(task)}
+                actions={menuFor(task, 'idle')}
+              />
+            ))}
           </ul>
         </Panel>
       )}

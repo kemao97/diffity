@@ -1,6 +1,6 @@
 use crate::agents::{
-    AgentAction, AgentEvent, AgentInfo, Chat, ChatMessage, ContextChip, ModelCatalog, RunModel,
-    StartChat,
+    AgentAction, AgentEvent, AgentInfo, Chat, ChatMessage, ContextChip, EarlierRun, LinkedProject, ModelCatalog,
+    RunModel, SentAs, StartChat,
 };
 use crate::core::AppError;
 use tauri::ipc::Channel;
@@ -49,13 +49,17 @@ pub async fn get_chat_messages(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn send_prompt(
     state: State<'_, AppState>,
     chat_id: String,
     text: String,
     context: Vec<ContextChip>,
+    sent_as: Option<SentAs>,
+    earlier: Option<Vec<EarlierRun>>,
     action: AgentAction,
     model: Option<RunModel>,
+    projects: Option<Vec<LinkedProject>>,
     on_event: Channel<AgentEvent>,
 ) -> Result<(), AppError> {
     let sink = Box::new(move |event: AgentEvent| {
@@ -65,7 +69,17 @@ pub async fn send_prompt(
     });
     state
         .agents
-        .send_prompt(&chat_id, text, context, action, model.unwrap_or_default(), sink)
+        .send_prompt(
+            &chat_id,
+            text,
+            context,
+            sent_as,
+            earlier.unwrap_or_default(),
+            action,
+            model.unwrap_or_default(),
+            projects.unwrap_or_default(),
+            sink,
+        )
         .await
 }
 

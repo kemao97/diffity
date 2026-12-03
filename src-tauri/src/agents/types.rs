@@ -65,6 +65,30 @@ pub struct ModelCatalog {
     pub fetched_at: String,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkReason {
+    Group,
+    Mentioned,
+}
+
+/// Another project the agent may read during a run: one in the same group as the repo, or one the user mentioned.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedProject {
+    pub path: String,
+    pub name: String,
+    pub reason: LinkReason,
+}
+
+/// A review, fix or guide that ran in the chat's view since the user's last message, with the reply it ended on.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct EarlierRun {
+    pub title: String,
+    pub summary: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextChip {
@@ -136,14 +160,22 @@ pub enum AgentAction {
     },
 }
 
-impl AgentAction {
-    /// Actions that may edit files and must run in a chat whose mode allows writes (`resolve` / `edit`).
-    pub fn needs_write_mode(&self) -> bool {
-        matches!(
-            self,
-            AgentAction::Thread { .. } | AgentAction::ReviewFeedback { .. }
-        )
-    }
+/// A conversation is a chat you type in, turn after turn; a run is one review, fix or guide.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatKind {
+    #[default]
+    Run,
+    Conversation,
+}
+
+/// How a message reached a conversation the agent was still working on: sent to steer it, or an edited version of
+/// the message it was working on. The agent is told it was stopped for it; the saved text stays what was typed.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SentAs {
+    Steer,
+    Edit,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -155,6 +187,8 @@ pub struct StartChat {
     pub session_id: String,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub kind: ChatKind,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -167,6 +201,11 @@ pub struct Chat {
     pub title: String,
     pub created_at: String,
     pub updated_at: String,
+    /// The view the chat's review session belongs to, when it has one.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub r#ref: Option<String>,
+    #[serde(default)]
+    pub kind: ChatKind,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -218,6 +257,10 @@ pub enum AgentEvent {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locations: Option<Vec<String>>,
     },
     Plan {
         entries: Vec<PlanEntry>,
@@ -237,6 +280,9 @@ pub enum AgentEvent {
         code: String,
         message: String,
     },
+    /// The project's working tree is busy with another turn (started in another window); this one starts after it.
+    Waiting,
+    Preparing,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +300,8 @@ pub struct UserMessageContent {
     /// Model and effort the turn ran with; absent on chats saved before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<RunModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_as: Option<SentAs>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

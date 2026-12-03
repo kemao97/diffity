@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::core::store::Store;
+use crate::core::task::PR_BRANCH_CONFIG;
 use crate::core::types::{AuthorType, ReviewState, Thread, ThreadStatus};
 use crate::core::{git, AppError, Result};
 use serde_json::json;
@@ -19,6 +20,8 @@ struct FullThread {
     thread: RemoteThread,
     comments: Vec<RemoteComment>,
 }
+
+const DIFFITY_REPO: &str = "nilbuild/diffity";
 
 pub struct GithubService {
     store: Arc<Store>,
@@ -455,33 +458,173 @@ impl GithubService {
         })
     }
 
-    pub async fn checkout_pr(&self, repo_path: &str, url_or_number: String) -> Result<PullRequest> {
+    pub async fn view_pr(&self, repo_path: &str, url_or_number: String) -> Result<PullRequest> {
         let PrRemote { name: remote_name, slug } = self.pr_remote(repo_path).await?;
-        let input = url_or_number.trim();
-        let number = if let Some(pr_ref) = remote::parse_pr_url(input) {
-            if !pr_ref.slug.matches(&slug) {
-                return Err(AppError::new(
-                    "wrong_repo",
-                    format!(
-                        "PR belongs to {} but this repository's pull requests are on {} (the `{remote_name}` remote)",
-                        pr_ref.slug.full_name(),
-                        slug.full_name()
-                    ),
-                ));
-            }
-            pr_ref.number
-        } else {
-            input
-                .trim_start_matches('#')
-                .parse::<u64>()
-                .map_err(|_| AppError::invalid("expected a PR number or GitHub PR URL"))?
-        };
+        let number = pr_number_from_input(&url_or_number, &slug, &remote_name)?;
         let token = self.require_token().await?;
         let pr = self.fetch_pr(&token, &slug, number).await?;
+        fetch_base(repo_path, &remote_name, &pr.base_ref_name).await?;
+        fetch_view_ref(repo_path, &remote_name, number).await?;
+        self.remember_fork(repo_path, number, &pr);
+        let pull = with_remote(pr.to_pull_request(), &remote_name);
+        let meta = ViewedPr {
+            number,
+            title: pull.title.clone(),
+            author: pull.author.clone(),
+            url: pull.url.clone(),
+            base_ref: pull.base_ref.clone(),
+            base_remote: pull.base_remote.clone(),
+            additions: pull.additions,
+            deletions: pull.deletions,
+            opened_at: crate::core::store::now(),
+            state: pull.state.clone(),
+            ended_at: None,
+        };
+        if let Ok(text) = serde_json::to_string(&meta) {
+            let _ = self.store.set_setting(&pr_view_key(repo_path, number), &text);
+        }
+        Ok(pull)
+    }
+
+    fn remember_fork(&self, repo_path: &str, number: u64, pr: &PrNode) {
+        let fork = if pr.is_cross_repository.unwrap_or(true) { "1" } else { "0" };
+        let _ = self.store.set_setting(&pr_fork_key(repo_path, number), fork);
+    }
+
+    pub async fn viewed_prs(&self, repo_path: &str) -> Result<Vec<ViewedPr>> {
+        let prefix = crate::core::review_copy::VIEW_REF_PREFIX;
+        let out = gitcli::run_ok(repo_path, &["for-each-ref", "--format=%(refname)", prefix]).await?;
+        let mut prs: Vec<ViewedPr> = out
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(prefix)?.parse::<u64>().ok())
+            .map(|number| {
+                let stored = self.store.get_setting(&pr_view_key(repo_path, number)).ok().flatten();
+                stored
+                    .and_then(|text| serde_json::from_str::<ViewedPr>(&text).ok())
+                    .unwrap_or(ViewedPr { number, title: format!("Pull request #{number}"), author: String::new(), url: String::new(), base_ref: String::new(), base_remote: None, additions: 0, deletions: 0, opened_at: String::new(), state: String::new(), ended_at: None })
+            })
+            .collect();
+        prs.sort_by(|a, b| b.opened_at.cmp(&a.opened_at));
+        Ok(prs)
+    }
+
+    pub async fn refresh_viewed_states(&self, repo_path: &str) -> Result<Vec<ViewedPr>> {
+        let prs = self.viewed_prs(repo_path).await?;
+        let mut out = Vec::with_capacity(prs.len());
+        for mut pr in prs {
+            if pr.ended_at.is_none() {
+                if let Ok(state) = self.pr_state(repo_path, pr.number as i64).await {
+                    if state != "OPEN" {
+                        pr.ended_at = Some(crate::core::store::now());
+                    }
+                    if state != pr.state {
+                        pr.state = state;
+                        if let Ok(text) = serde_json::to_string(&pr) {
+                            let _ = self.store.set_setting(&pr_view_key(repo_path, pr.number), &text);
+                        }
+                    }
+                }
+            }
+            out.push(pr);
+        }
+        Ok(out)
+    }
+
+    pub async fn forget_viewed_pr(&self, repo_path: &str, number: u64) -> Result<()> {
+        let view = pr_view_ref(number);
+        gitcli::run_ok(repo_path, &["update-ref", "-d", &view]).await?;
+        self.store.delete_setting(&pr_view_key(repo_path, number))?;
+        Ok(())
+    }
+
+    pub async fn adopt_viewed_pr(&self, repo_path: &str, number: u64) -> Result<()> {
+        self.move_viewed_review(repo_path, repo_path, number).await.map(|_| ())
+    }
+
+    pub async fn move_viewed_review(&self, from_repo: &str, to_repo: &str, number: u64) -> Result<bool> {
+        let moved = self.store.move_viewed_review_to(from_repo, to_repo, number, &pr_view_key(from_repo, number))?;
+        if let Err(error) = gitcli::run_ok(from_repo, &["update-ref", "-d", &pr_view_ref(number)]).await {
+            tracing::warn!("could not remove the view ref of PR #{number}: {}", error.message);
+        }
+        Ok(moved)
+    }
+
+    pub async fn pr_worktree_source(&self, repo_path: &str, number: u64) -> Result<crate::core::task::PrSource> {
+        let PrRemote { name: remote_name, slug } = self.pr_remote(repo_path).await?;
+        let token = self.require_token().await?;
+        let pr = self.fetch_pr(&token, &slug, number).await?;
+        fetch_base(repo_path, &remote_name, &pr.base_ref_name).await?;
+        let branch = pr_branch(repo_path, &remote_name, &slug, &pr, number).await?;
+        let same_repo = pr.head_repo_full_name().is_some_and(|name| name.eq_ignore_ascii_case(&slug.full_name()));
+        let mut fetched = None;
+        if let Some(head_remote) = &branch.head_remote {
+            let tracking = format!("refs/remotes/{head_remote}/{}", branch.head);
+            let refspec = format!("+refs/heads/{}:{tracking}", branch.head);
+            if gitcli::run(repo_path, &["fetch", "--no-tags", head_remote, &refspec]).await?.ok {
+                let sha = gitcli::run_ok(repo_path, &["rev-parse", &tracking]).await?;
+                fetched = Some((branch.local.clone(), sha, Some(format!("{head_remote}/{}", branch.head))));
+            }
+        }
+        let (local, head_sha, track) = match fetched {
+            Some(found) => found,
+            None => {
+                let pr_head = format!("refs/diffity/pr-head/{number}");
+                let refspec = format!("+refs/pull/{number}/head:{pr_head}");
+                gitcli::run_ok(repo_path, &["fetch", "--no-tags", &remote_name, &refspec]).await?;
+                (format!("pr-{number}"), gitcli::run_ok(repo_path, &["rev-parse", &pr_head]).await?, None)
+            }
+        };
+        let head_repo = pr.head_repo_full_name().map(str::to_string);
+        let cross_repo = pr.is_cross_repository.unwrap_or(!same_repo);
+        let base_url = gitcli::run_ok(repo_path, &["remote", "get-url", &remote_name]).await.unwrap_or_default();
+        let head_url = head_repo.as_ref().filter(|_| cross_repo).map(|name| {
+            if !base_url.starts_with("http") {
+                return format!("git@github.com:{name}.git");
+            }
+            match pr.head_repository.as_ref().and_then(|r| r.url.as_deref()) {
+                Some(url) => format!("{}.git", url.trim_end_matches('/')),
+                None => format!("https://github.com/{name}.git"),
+            }
+        });
+        let login = self.auth_status().await.ok().and_then(|status| status.login);
+        let owns_head = head_repo
+            .as_deref()
+            .and_then(|name| name.split('/').next())
+            .zip(login.as_deref())
+            .is_some_and(|(owner, login)| owner.eq_ignore_ascii_case(login));
+        Ok(crate::core::task::PrSource {
+            repo_path: repo_path.to_string(),
+            number: number as i64,
+            title: pr.title.clone(),
+            url: pr.url.clone(),
+            base_ref: format!("{remote_name}/{}", pr.base_ref_name),
+            branch: local,
+            head_ref: branch.head.clone(),
+            head_remote: branch.head_remote.clone().or_else(|| same_repo.then(|| remote_name.clone())),
+            head_repo,
+            head_url,
+            cross_repo,
+            maintainer_can_modify: pr.maintainer_can_modify.unwrap_or(false) || owns_head,
+            head_sha: head_sha.trim().to_string(),
+            track,
+        })
+    }
+
+    pub async fn get_pr(&self, repo_path: &str, number: u64) -> Result<PullRequest> {
+        let PrRemote { name: remote_name, slug } = self.pr_remote(repo_path).await?;
+        let token = self.require_token().await?;
+        let pr = self.fetch_pr(&token, &slug, number).await?;
+        Ok(with_remote(pr.to_pull_request(), &remote_name))
+    }
+
+    pub async fn checkout_pr(&self, repo_path: &str, url_or_number: String) -> Result<PullRequest> {
+        let PrRemote { name: remote_name, slug } = self.pr_remote(repo_path).await?;
+        let number = pr_number_from_input(&url_or_number, &slug, &remote_name)?;
+        let token = self.require_token().await?;
+        let pr = self.fetch_pr(&token, &slug, number).await?;
+        self.remember_fork(repo_path, number, &pr);
         // The PR diff is `<remote>/<base>...HEAD`, so the base must be current too.
-        let base = pr.base_ref_name.as_str();
-        let base_refspec = format!("+refs/heads/{base}:refs/remotes/{remote_name}/{base}");
-        gitcli::run_ok(repo_path, &["fetch", &remote_name, &base_refspec]).await?;
+        fetch_base(repo_path, &remote_name, &pr.base_ref_name).await?;
         let branch = pr_branch(repo_path, &remote_name, &slug, &pr, number).await?;
         let worktrees = git::list_worktrees(Path::new(repo_path))?;
         if let Some(tree) = worktrees.iter().find(|tree| !tree.is_current && tree.branch.as_deref() == Some(branch.local.as_str())) {
@@ -579,11 +722,11 @@ impl GithubService {
         let token = self.require_token().await?;
         let pr = self.fetch_pr(&token, &slug, pr_number).await?;
         let files = self.fetch_pr_files(&token, &slug, pr_number).await?;
-        let head = gitcli::head_sha(repo_path).await?;
-        let locally_changed = gitcli::changed_files(repo_path).await?;
+        let shown = pr_shown(repo_path, &remote_name, &pr, pr_number).await?;
+        let viewing = !shown.checked_out;
+        let (pr_ref, head, locally_changed) = (shown.pr_ref, shown.head, shown.locally_changed);
         let store = self.store.clone();
         let repo = repo_path.to_string();
-        let pr_ref = format!("{remote_name}/{}...HEAD", pr.base_ref_name);
         let head_for_anchor = head.clone();
         let (threads, sessions, anchors, lines) = tokio::task::spawn_blocking(move || -> Result<_> {
             let repo_dir = std::path::Path::new(&repo);
@@ -608,7 +751,7 @@ impl GithubService {
                 .map(|t| t.file_path.as_str())
                 .collect();
             for path in commented {
-                if let Ok(patch) = crate::core::diff::get_file_patch(repo_dir, &pr_ref, path, None, false) {
+                if let Ok(patch) = crate::core::diff::get_file_patch(repo_dir, &pr_ref, path, None, false, crate::core::diff::DEFAULT_CONTEXT_LINES) {
                     if let Some(file) = crate::core::repo_threads::index_patch(&patch).remove(path) {
                         lines.insert(path.to_string(), file);
                     }
@@ -619,6 +762,13 @@ impl GithubService {
         .await
         .map_err(|e| AppError::internal(e.to_string()))??;
         let head_mismatch = (!head.eq_ignore_ascii_case(&pr.head_ref_oid)).then(|| {
+            if viewing {
+                return format!(
+                    "PR #{pr_number} has new commits since you opened it (you're viewing {}, its head is {}). Click Update above the diff, check your comments still fit, then try again.",
+                    short(&head),
+                    short(&pr.head_ref_oid)
+                );
+            }
             format!(
                 "Your local branch is at {} but PR #{pr_number}'s head is {}. Update it from the notice above the diff (or push your commits), then try again.",
                 short(&head),
@@ -936,10 +1086,10 @@ impl GithubService {
         let token = self.require_token().await?;
         let pr = self.fetch_pr(&token, &slug, pr_number).await?;
         let pr_files = self.fetch_pr_files(&token, &slug, pr_number).await?;
-        let head = gitcli::head_sha(repo_path).await?;
+        let shown = pr_shown(repo_path, &remote_name, &pr, pr_number).await?;
+        let (pr_ref, head) = (shown.pr_ref, shown.head);
         let store = self.store.clone();
         let repo = repo_path.to_string();
-        let pr_ref = format!("{remote_name}/{}...HEAD", pr.base_ref_name);
         let (threads, anchors) = tokio::task::spawn_blocking(move || -> Result<_> {
             let repo_dir = std::path::Path::new(&repo);
             let pr_base = crate::core::diff::resolve_ref(repo_dir, &pr_ref)
@@ -1118,6 +1268,30 @@ impl GithubService {
         Ok(GitOpResult { ok: out.ok, output: out.output })
     }
 
+    /// Whether the user starred Diffity, or `None` when not signed in to GitHub.
+    pub async fn diffity_starred(&self) -> Result<Option<bool>> {
+        let Some(token) = self.token().await? else {
+            return Ok(None);
+        };
+        self.http.is_starred(&token, DIFFITY_REPO).await.map(Some)
+    }
+
+    /// Stars Diffity's repository with the user's GitHub sign-in.
+    pub async fn star_diffity(&self) -> Result<()> {
+        let token = self.require_token().await?;
+        self.http.star(&token, DIFFITY_REPO).await
+    }
+
+    /// Commits only the picked files (no amend, no hooks bypass); other staged changes stay staged.
+    pub async fn git_commit_paths(&self, repo_path: &str, message: &str, paths: &[String]) -> Result<GitOpResult> {
+        let message = message.trim();
+        if message.is_empty() {
+            return Err(AppError::invalid("a commit message is required"));
+        }
+        let out = gitcli::commit_paths(repo_path, message, paths).await?;
+        Ok(GitOpResult { ok: out.ok, output: out.output })
+    }
+
     /// Resolves or reopens a review thread on GitHub only.
     pub async fn push_resolved(&self, github_thread_id: &str, resolved: bool) -> Result<()> {
         let token = self.require_token().await?;
@@ -1199,8 +1373,6 @@ fn event_name(event: ReviewEvent) -> &'static str {
     }
 }
 
-/// Git config key (under `branch.<name>.`) recording which PR a `pr-<n>` branch was checked out from.
-const PR_BRANCH_CONFIG: &str = "diffityPr";
 
 /// The repository a branch tracks (`branch.<b>.remote`), e.g. a fork after `gh pr checkout`.
 fn with_remote(mut pr: PullRequest, remote: &str) -> PullRequest {
@@ -1261,6 +1433,114 @@ async fn fetch_pr_head(repo_path: &str, remote_name: &str, number: u64, branch: 
 struct PrRemote {
     name: String,
     slug: RepoSlug,
+}
+
+pub fn pr_view_ref(number: u64) -> String {
+    format!("{}{number}", crate::core::review_copy::VIEW_REF_PREFIX)
+}
+
+pub fn pr_fork_key(repo_path: &str, number: u64) -> String {
+    format!("pr.fork:{repo_path}#{number}")
+}
+
+pub async fn untrusted_checkout(store: &Store, repo_path: &str) -> bool {
+    if let Ok(Some(fork)) = crate::core::task::pr_fork_at(store, repo_path) {
+        return fork;
+    }
+    let Ok(Some(branch)) = gitcli::current_branch(repo_path).await else {
+        return false;
+    };
+    let Some(number) = linked_pr_number(repo_path, &branch).await else {
+        return false;
+    };
+    match store.get_setting(&pr_fork_key(repo_path, number)).ok().flatten().as_deref() {
+        Some(flag) => flag == "1",
+        None => {
+            let key = format!("branch.{branch}.remote");
+            let remote = gitcli::run(repo_path, &["config", "--get", &key]).await.ok().filter(|out| out.ok).map(|out| out.output.trim().to_string());
+            remote.as_deref() != Some("origin")
+        }
+    }
+}
+
+fn pr_view_key(repo_path: &str, number: u64) -> String {
+    format!("pr.view:{repo_path}#{number}")
+}
+
+fn pr_number_from_input(input: &str, slug: &RepoSlug, remote_name: &str) -> Result<u64> {
+    let input = input.trim();
+    if let Some(pr_ref) = remote::parse_pr_url(input) {
+        if !pr_ref.slug.matches(slug) {
+            return Err(AppError::new(
+                "wrong_repo",
+                format!(
+                    "PR belongs to {} but this repository's pull requests are on {} (the `{remote_name}` remote)",
+                    pr_ref.slug.full_name(),
+                    slug.full_name()
+                ),
+            ));
+        }
+        return Ok(pr_ref.number);
+    }
+    input
+        .trim_start_matches('#')
+        .parse::<u64>()
+        .map_err(|_| AppError::invalid("expected a PR number or GitHub PR URL"))
+}
+
+async fn fetch_base(repo_path: &str, remote_name: &str, base: &str) -> Result<()> {
+    let base_refspec = format!("+refs/heads/{base}:refs/remotes/{remote_name}/{base}");
+    gitcli::run_ok(repo_path, &["fetch", remote_name, &base_refspec]).await?;
+    Ok(())
+}
+
+async fn fetch_view_ref(repo_path: &str, remote_name: &str, number: u64) -> Result<()> {
+    let refspec = format!("+refs/pull/{number}/head:{}", pr_view_ref(number));
+    gitcli::run_ok(repo_path, &["fetch", "--no-tags", remote_name, &refspec]).await?;
+    Ok(())
+}
+
+async fn is_checked_out(repo_path: &str, pr: &PrNode, number: u64) -> bool {
+    let Ok(Some(branch)) = gitcli::current_branch(repo_path).await else {
+        return false;
+    };
+    if linked_pr_number(repo_path, &branch).await == Some(number) {
+        return true;
+    }
+    !pr.is_cross_repository.unwrap_or(false) && branch == pr.head_ref_name
+}
+
+struct PrShown {
+    checked_out: bool,
+    pr_ref: String,
+    head: String,
+    locally_changed: HashSet<String>,
+}
+
+async fn pr_shown(repo_path: &str, remote_name: &str, pr: &PrNode, number: u64) -> Result<PrShown> {
+    if is_checked_out(repo_path, pr, number).await {
+        return Ok(PrShown {
+            checked_out: true,
+            pr_ref: format!("{remote_name}/{}...HEAD", pr.base_ref_name),
+            head: gitcli::head_sha(repo_path).await?,
+            locally_changed: gitcli::changed_files(repo_path).await?,
+        });
+    }
+    let view = pr_view_ref(number);
+    let target = format!("{view}^{{commit}}");
+    let existing = gitcli::run(repo_path, &["rev-parse", "--verify", "--quiet", &target]).await?;
+    let head = if existing.ok && !existing.output.trim().is_empty() {
+        existing.output.trim().to_string()
+    } else {
+        fetch_view_ref(repo_path, remote_name, number).await?;
+        gitcli::run_ok(repo_path, &["rev-parse", "--verify", &target]).await?.trim().to_string()
+    };
+    Ok(PrShown {
+        checked_out: false,
+        pr_ref: format!("{remote_name}/{}...{view}", pr.base_ref_name),
+        head,
+        locally_changed: HashSet::new(),
+    })
 }
 
 async fn branch_head_repo(repo_path: &str, branch: &str) -> Option<RepoSlug> {

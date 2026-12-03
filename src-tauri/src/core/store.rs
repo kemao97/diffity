@@ -274,6 +274,11 @@ fn merge_sessions(conn: &Connection, from: &str, into: &str) -> Result<()> {
         |r| r.get(0),
     )?;
     if has_chats {
+        conn.execute(
+            "UPDATE chats SET repo_path = (SELECT repo_path FROM review_sessions WHERE id = ?2) \
+             WHERE id IN (SELECT chat_id FROM agent_chat_sessions WHERE session_id = ?1)",
+            params![from, into],
+        )?;
         conn.execute("UPDATE agent_chat_sessions SET session_id = ?2 WHERE session_id = ?1", params![from, into])?;
     }
     conn.execute("DELETE FROM review_sessions WHERE id = ?1", [from])?;
@@ -367,7 +372,84 @@ fn migrate_v10(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-const SCHEMA_VERSION: i64 = 10;
+/// `kind`: `conversation` for chats typed in the agent panel, `run` for reviews, fixes and other one-off runs.
+fn migrate_v11(conn: &Connection) -> Result<()> {
+    let has_table = conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chats'")?.exists([])?;
+    if !has_table {
+        return Ok(());
+    }
+    let has_column = conn
+        .prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'kind'")?
+        .exists([])?;
+    if !has_column {
+        conn.execute_batch("ALTER TABLE chats ADD COLUMN kind TEXT NOT NULL DEFAULT 'run';")?;
+    }
+    Ok(())
+}
+
+fn migrate_v12(conn: &Connection) -> Result<()> {
+    let has_column = conn
+        .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'kind'")?
+        .exists([])?;
+    if !has_column {
+        conn.execute_batch(
+            "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'task';
+             ALTER TABLE tasks ADD COLUMN head_remote TEXT NULL;
+             ALTER TABLE tasks ADD COLUMN head_url TEXT NULL;
+             ALTER TABLE tasks ADD COLUMN head_repo TEXT NULL;
+             ALTER TABLE tasks ADD COLUMN head_ref TEXT NULL;
+             ALTER TABLE tasks ADD COLUMN cross_repo INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE tasks ADD COLUMN maintainer_can_modify INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
+}
+
+fn migrate_v13(conn: &Connection) -> Result<()> {
+    let has_column = conn
+        .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'ended'")?
+        .exists([])?;
+    if !has_column {
+        conn.execute_batch("ALTER TABLE tasks ADD COLUMN ended TEXT NULL;")?;
+    }
+    Ok(())
+}
+
+/// Terminal agents reviewing a PR in its review copy used to file their comments under a session of the copy's
+/// folder, which no view shows. Moves them to the session of the repo the copy was made from.
+fn migrate_v14(conn: &Connection) -> Result<()> {
+    let sessions = {
+        let mut stmt = conn.prepare("SELECT id, repo_path, ref, scope FROM review_sessions")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let repos: std::collections::BTreeSet<&str> = sessions.iter().map(|(_, repo, _, _)| repo.as_str()).collect();
+    for (id, copy, r#ref, scope) in &sessions {
+        let Some(repo) = crate::core::review_copy::source_among(copy, repos.iter().copied()) else {
+            continue;
+        };
+        let twin: Option<String> = conn
+            .query_row(
+                "SELECT id FROM review_sessions WHERE repo_path = ?1 AND ref = ?2 AND scope = ?3",
+                params![repo, r#ref, scope],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match twin {
+            Some(into) => {
+                conn.execute("UPDATE OR IGNORE guides SET session_id = ?2 WHERE session_id = ?1", params![id, into])?;
+                conn.execute("DELETE FROM guides WHERE session_id = ?1", [id])?;
+                merge_sessions(conn, id, &into)?;
+            }
+            None => {
+                conn.execute("UPDATE review_sessions SET repo_path = ?2 WHERE id = ?1", params![id, repo])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+const SCHEMA_VERSION: i64 = 14;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -435,6 +517,18 @@ impl Store {
             }
             if version < 10 {
                 migrate_v10(conn)?;
+            }
+            if version < 11 {
+                migrate_v11(conn)?;
+            }
+            if version < 12 {
+                migrate_v12(conn)?;
+            }
+            if version < 13 {
+                migrate_v13(conn)?;
+            }
+            if version < 14 {
+                migrate_v14(conn)?;
             }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             Ok(())
@@ -908,6 +1002,53 @@ impl Store {
             r#ref: r#ref.to_string(),
             scope: scope.to_string(),
         })
+    }
+
+    pub fn move_viewed_review(&self, repo_path: &str, number: u64, view_setting: &str) -> Result<bool> {
+        self.move_viewed_review_to(repo_path, repo_path, number, view_setting)
+    }
+
+    pub fn move_viewed_review_to(&self, from_repo: &str, to_repo: &str, number: u64, view_setting: &str) -> Result<bool> {
+        let from: Vec<(String, String)> = self
+            .conn()?
+            .prepare_cached("SELECT id, ref FROM review_sessions WHERE repo_path = ?1")?
+            .query_map([from_repo], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, r#ref)| crate::core::review_copy::viewed_pr_number(r#ref) == Some(number))
+            .collect();
+        let moved = !from.is_empty();
+        for (id, from_ref) in from {
+            let base = from_ref.split_once("...").map_or(from_ref.as_str(), |(base, _)| base);
+            let into = self.get_or_create_session(to_repo, &format!("{base}...HEAD"))?;
+            let mut conn = self.conn()?;
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE comments SET thread_id = (SELECT k.id FROM threads k JOIN threads d ON d.github_thread_id = k.github_thread_id \
+                   WHERE d.id = comments.thread_id AND k.session_id = ?2) \
+                 WHERE github_comment_id IS NULL AND thread_id IN (SELECT d.id FROM threads d JOIN threads k \
+                   ON k.github_thread_id = d.github_thread_id WHERE d.session_id = ?1 AND k.session_id = ?2)",
+                params![id, into.id],
+            )?;
+            tx.execute(
+                "DELETE FROM threads WHERE session_id = ?1 AND github_thread_id IN \
+                 (SELECT github_thread_id FROM threads WHERE session_id = ?2 AND github_thread_id IS NOT NULL)",
+                params![id, into.id],
+            )?;
+            tx.execute(
+                "UPDATE threads SET view_ref = ?2 WHERE session_id = ?1 AND (view_ref IS NULL OR view_ref = ?3)",
+                params![id, into.r#ref, from_ref],
+            )?;
+            tx.execute(
+                "UPDATE OR IGNORE guides SET session_id = ?2, ref = ?3 WHERE session_id = ?1",
+                params![id, into.id, into.r#ref],
+            )?;
+            tx.execute("DELETE FROM guides WHERE session_id = ?1", [&id])?;
+            merge_sessions(&tx, &id, &into.id)?;
+            tx.commit()?;
+        }
+        self.conn()?.execute("DELETE FROM settings WHERE key = ?1", [view_setting])?;
+        Ok(moved)
     }
 
     pub fn get_session_by_id(&self, session_id: &str) -> Result<ReviewSession> {
@@ -1768,7 +1909,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Deletes a project's comments, replies, reviews, viewed marks and Claude chats. Its git repo, settings and
+    /// Deletes a project's comments, replies, reviews, viewed marks, Claude chats and PR return point. Its git repo, settings and
     /// anything on GitHub are untouched.
     pub fn clear_project_data(&self, repo_path: &str) -> Result<()> {
         let mut conn = self.conn()?;
@@ -1779,11 +1920,12 @@ impl Store {
         )?;
         tx.execute("DELETE FROM review_sessions WHERE repo_path = ?1", [repo_path])?;
         tx.execute("DELETE FROM chats WHERE repo_path = ?1", [repo_path])?;
+        tx.execute("DELETE FROM settings WHERE key = ?1", [format!("pr.return:{repo_path}")])?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Deletes every project's data plus the recent projects list. Settings (theme, editor, Claude and GitHub
+    /// Deletes every project's data (PR return points included) plus the recent projects list. Settings (theme, editor, Claude and GitHub
     /// preferences) and logins are kept; `cache_keys` are settings that only cache data and go too.
     pub fn reset_all_data(&self, cache_keys: &[&str]) -> Result<()> {
         let mut conn = self.conn()?;
@@ -1792,7 +1934,8 @@ impl Store {
             "DELETE FROM viewed_files;
              DELETE FROM review_sessions;
              DELETE FROM chats;
-             DELETE FROM repos;",
+             DELETE FROM repos;
+             DELETE FROM settings WHERE key LIKE 'pr.return:%';",
         )?;
         for key in cache_keys {
             tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
@@ -1824,6 +1967,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 13);
+    }
+
+    #[test]
+    fn clearing_and_resetting_drop_pr_return_points() {
+        let store = Store::open_in_memory().unwrap();
+        store.set_setting("pr.return:/a", "{}").unwrap();
+        store.set_setting("pr.return:/b", "{}").unwrap();
+        store.set_setting("theme", "dark").unwrap();
+        store.clear_project_data("/a").unwrap();
+        assert_eq!(store.get_setting("pr.return:/a").unwrap(), None);
+        assert!(store.get_setting("pr.return:/b").unwrap().is_some());
+        store.reset_all_data(&[]).unwrap();
+        assert_eq!(store.get_setting("pr.return:/b").unwrap(), None);
+        assert_eq!(store.get_setting("theme").unwrap().as_deref(), Some("dark"));
     }
 
     #[test]
@@ -1870,6 +2027,102 @@ mod tests {
     }
 
     #[test]
+    fn checking_out_a_viewed_pr_keeps_one_review() {
+        let store = Store::open_in_memory().unwrap();
+        let viewed = store.get_or_create_session("/r", "origin/main...refs/diffity/pr/12").unwrap();
+        let other = store.get_or_create_session("/r", "origin/main...refs/diffity/pr/13").unwrap();
+        store
+            .conn()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO threads (id, session_id, file_path, side, start_line, end_line, status, created_at, updated_at, view_ref)
+                   VALUES ('t1', '{v}', 'a.rs', 'new', 1, 1, 'open', 'x', 'x', 'origin/main...refs/diffity/pr/12'),
+                          ('t2', '{o}', 'b.rs', 'new', 1, 1, 'open', 'x', 'x', 'origin/main...refs/diffity/pr/13'),
+                          ('dup', '{v}', 'c.rs', 'new', 1, 1, 'open', 'x', 'x', 'origin/main...refs/diffity/pr/12');
+                 UPDATE threads SET github_thread_id = 'G' WHERE id = 'dup';
+                 INSERT INTO comments (id, thread_id, author_type, author_name, body, github_comment_id, created_at)
+                   VALUES ('c1', 'dup', 'user', 'me', 'synced', 7, 'x'), ('c2', 'dup', 'user', 'me', 'draft reply', NULL, 'z');
+                 INSERT INTO viewed_files (session_id, file_path, content_hash) VALUES ('{v}', 'a.rs', 'h');
+                 INSERT INTO guides (session_id, ref, fingerprint, agent_name, content_json, created_at)
+                   VALUES ('{v}', 'origin/main...refs/diffity/pr/12', 'f', 'Claude', '{{}}', 'x');",
+                v = viewed.id,
+                o = other.id
+            ))
+            .unwrap();
+
+        let branch = store.get_or_create_session("/r", "origin/main...HEAD").unwrap();
+        store
+            .conn()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO threads (id, session_id, file_path, side, start_line, end_line, status, created_at, updated_at, github_thread_id)
+                   VALUES ('kept', '{b}', 'c.rs', 'new', 1, 1, 'open', 'x', 'x', 'G');
+                 INSERT INTO comments (id, thread_id, author_type, author_name, body, github_comment_id, created_at)
+                   VALUES ('c0', 'kept', 'user', 'me', 'synced', 7, 'a');",
+                b = branch.id
+            ))
+            .unwrap();
+
+        store.set_setting("pr.view:/r#12", "{}").unwrap();
+        assert!(store.move_viewed_review("/r", 12, "pr.view:/r#12").unwrap());
+        assert!(store.get_setting("pr.view:/r#12").unwrap().is_none());
+
+        let threads = store.list_threads(&branch.id, None).unwrap();
+        assert_eq!(threads.len(), 2);
+        let moved = threads.iter().find(|t| t.id == "t1").unwrap();
+        assert_eq!(moved.view_ref.as_deref(), Some("origin/main...HEAD"));
+        let kept = threads.iter().find(|t| t.id == "kept").unwrap();
+        let bodies: Vec<_> = kept.comments.iter().map(|c| c.body.as_str()).collect();
+        assert_eq!(bodies, vec!["synced", "draft reply"]);
+        assert!(store.get_session_by_id(&viewed.id).is_err());
+        assert_eq!(store.list_threads(&other.id, None).unwrap().len(), 1);
+        let marks: i64 = store
+            .conn()
+            .unwrap()
+            .query_row("SELECT count(*) FROM viewed_files WHERE session_id = ?1", [&branch.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(marks, 1);
+        let guide: String = store
+            .conn()
+            .unwrap()
+            .query_row("SELECT ref FROM guides WHERE session_id = ?1", [&branch.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(guide, "origin/main...HEAD");
+        assert!(!store.move_viewed_review("/r", 12, "pr.view:/r#12").unwrap());
+    }
+
+    #[test]
+    fn a_viewed_review_moves_into_a_pr_worktree() {
+        let store = Store::open_in_memory().unwrap();
+        let viewed = store.get_or_create_session("/r", "origin/main...refs/diffity/pr/12").unwrap();
+        let worktree = store.get_or_create_session("/w", "origin/main...HEAD").unwrap();
+        store
+            .conn()
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO threads (id, session_id, file_path, side, start_line, end_line, status, created_at, updated_at, view_ref, github_thread_id)
+                   VALUES ('t1', '{v}', 'a.rs', 'new', 1, 1, 'open', 'x', 'x', 'origin/main...refs/diffity/pr/12', NULL),
+                          ('dup', '{v}', 'c.rs', 'new', 1, 1, 'open', 'x', 'x', 'origin/main...refs/diffity/pr/12', 'G'),
+                          ('kept', '{w}', 'c.rs', 'new', 1, 1, 'open', 'x', 'x', 'origin/main...HEAD', 'G');
+                 INSERT INTO viewed_files (session_id, file_path, content_hash) VALUES ('{v}', 'a.rs', 'h');",
+                v = viewed.id,
+                w = worktree.id
+            ))
+            .unwrap();
+        store.set_setting("pr.view:/r#12", "{}").unwrap();
+        assert!(store.move_viewed_review_to("/r", "/w", 12, "pr.view:/r#12").unwrap());
+        assert!(store.get_setting("pr.view:/r#12").unwrap().is_none());
+        assert!(store.get_session_by_id(&viewed.id).is_err());
+        let threads = store.list_threads(&worktree.id, None).unwrap();
+        let mut ids: Vec<_> = threads.iter().map(|t| t.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["kept", "t1"]);
+        assert_eq!(threads.iter().find(|t| t.id == "t1").unwrap().view_ref.as_deref(), Some("origin/main...HEAD"));
+        assert!(store.list_repo_threads("/r").unwrap().is_empty());
+        assert_eq!(store.list_viewed(&worktree.id).unwrap().len(), 1);
+    }
+
+    #[test]
     fn v4_keeps_sessions_and_their_threads() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
@@ -1889,6 +2142,35 @@ mod tests {
         assert_eq!(store.list_threads("s1", None).unwrap().len(), 1);
         let fk: bool = store.conn().unwrap().pragma_query_value(None, "foreign_keys", |r| r.get(0)).unwrap();
         assert!(fk);
+    }
+
+    #[test]
+    fn v14_moves_review_copy_sessions_to_their_repo() {
+        let store = Store::open_in_memory().unwrap();
+        let copies = Path::new("/data/review-copies");
+        let copy = crate::core::review_copy::path_for(copies, Path::new("/r"), 220);
+        let copy = copy.to_str().unwrap();
+        let other = crate::core::review_copy::path_for(copies, Path::new("/r"), 221);
+        let other = other.to_str().unwrap();
+        let pr = "origin/main...refs/diffity/pr/220";
+        {
+            let conn = store.conn().unwrap();
+            conn.execute(
+                "INSERT INTO review_sessions (id, repo_path, ref, scope, created_at) VALUES
+                   ('real', '/r', ?1, '', 'x'), ('copy', ?2, ?1, '', 'x'), ('lone', ?3, 'origin/main...refs/diffity/pr/221', '', 'x')",
+                params![pr, copy, other],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO threads (id, session_id, file_path, side, start_line, end_line, status, created_at, updated_at) VALUES
+                   ('t1', 'copy', 'a.rs', 'new', 1, 1, 'open', 'x', 'x'), ('t2', 'lone', 'a.rs', 'new', 1, 1, 'open', 'x', 'x');",
+            )
+            .unwrap();
+            migrate_v14(&conn).unwrap();
+        }
+        assert!(store.get_session_by_id("copy").is_err());
+        assert_eq!(store.list_threads("real", None).unwrap().len(), 1);
+        assert_eq!(store.get_session_by_id("lone").unwrap().repo_path, "/r");
     }
 
     #[test]

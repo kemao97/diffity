@@ -1,7 +1,7 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: -apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', Helvetica, Arial, sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Inter Variable', system-ui, 'Segoe UI', Helvetica, Arial, sans-serif;
   --font-mono: 'SF Mono', 'Cascadia Code', 'Fira Code', 'JetBrains Mono', 'Consolas', 'Menlo', monospace;
 
   --text-xs: 12px;
@@ -38,6 +38,7 @@
   --color-diff-expanded-gutter: #f3f6fa;
   --color-diff-comment-bg: #fff8d6;
   --color-diff-comment-gutter: #ecd364;
+  --color-diff-comment-mark: #d4a72c;
 
   --color-accent: #0969da;
   --color-claude: #c96442;
@@ -77,6 +78,31 @@
   --shadow-overlay: 0 8px 24px rgba(66, 74, 83, 0.14), 0 1px 3px rgba(66, 74, 83, 0.08);
 }
 
+/* A project's colour, set as --project and --project-ink on the element. */
+@utility project-tint {
+  background-color: color-mix(in oklab, var(--project) 22%, var(--color-frame));
+  color: color-mix(in oklab, var(--project) 55%, var(--color-text));
+}
+
+@utility project-tint-strong {
+  background-color: color-mix(in oklab, var(--project) 34%, var(--color-frame));
+  color: color-mix(in oklab, var(--project) 40%, var(--color-text));
+}
+
+@utility project-wash {
+  background-color: color-mix(in oklab, var(--project) 16%, var(--color-frame));
+  box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--project) 55%, transparent);
+}
+
+@utility project-text {
+  color: color-mix(in oklab, var(--project) 60%, var(--color-text));
+}
+
+@utility project-solid {
+  background-color: var(--project);
+  color: var(--project-ink);
+}
+
 [data-theme='dark'] {
   --color-bg: #19191c;
   --color-bg-secondary: #1e1e21;
@@ -103,6 +129,7 @@
   --color-diff-expanded-gutter: #1f2024;
   --color-diff-comment-bg: rgba(234, 179, 8, 0.1);
   --color-diff-comment-gutter: rgba(234, 179, 8, 0.3);
+  --color-diff-comment-mark: #d29922;
 
   --color-accent: #3b82f6;
   --color-claude: #e08a6d;
@@ -170,14 +197,14 @@
 :root {
   --code-size: 13px;
   --code-line: 22px;
-  --tab-size: 8;
+  --tab-size: 4;
   --gutter-w: max(48px, calc(var(--code-size) * 3.8));
 }
 
 html,
 body {
   height: 100%;
-  overflow: hidden;
+  overflow: clip;
   font-family: var(--font-sans);
   background: var(--color-bg);
   color: var(--color-text);
@@ -188,6 +215,12 @@ body {
 body {
   font-size: 13px;
   line-height: 20px;
+}
+
+/* No focus outlines or rings anywhere: text fields show focus with their border instead. */
+*:focus,
+*:focus-visible {
+  outline: none;
 }
 
 code,
@@ -219,6 +252,9 @@ pre,
 
 [data-nowrap] .code-cell > [data-find-line] {
   display: inline-block;
+}
+
+[data-nowrap] [data-code-shifted] .code-cell > [data-find-line] {
   translate: calc(var(--code-x, 0px) * -1) 0;
 }
 
@@ -248,6 +284,20 @@ td.diff-gutter.bg-diff-add-bg {
 tr.bg-diff-del-bg > td.diff-gutter:first-child,
 td.diff-gutter.bg-diff-del-bg {
   box-shadow: inset 2px 0 0 var(--color-diff-deleted);
+}
+
+td.diff-gutter.diff-gutter-marked {
+  box-shadow: inset -3px 0 0 var(--color-diff-comment-mark);
+}
+
+tr.bg-diff-add-bg > td.diff-gutter.diff-gutter-marked:first-child,
+td.diff-gutter.diff-gutter-marked.bg-diff-add-bg {
+  box-shadow: inset 2px 0 0 var(--color-diff-added), inset -3px 0 0 var(--color-diff-comment-mark);
+}
+
+tr.bg-diff-del-bg > td.diff-gutter.diff-gutter-marked:first-child,
+td.diff-gutter.diff-gutter-marked.bg-diff-del-bg {
+  box-shadow: inset 2px 0 0 var(--color-diff-deleted), inset -3px 0 0 var(--color-diff-comment-mark);
 }
 
 * {
@@ -322,17 +372,6 @@ dialog {
   animation: slide-down 0.2s ease-out;
 }
 
-@keyframes slide-in-right {
-  from {
-    transform: translateX(24px);
-    opacity: 0;
-  }
-  to {
-    transform: translateX(0);
-    opacity: 1;
-  }
-}
-
 .animate-fade-in {
   animation: fade-in 0.18s ease-out;
 }
@@ -405,10 +444,6 @@ dialog {
   .reveal {
     animation: none;
   }
-}
-
-.animate-slide-in-right {
-  animation: slide-in-right 0.15s ease-out;
 }
 
 @keyframes flash-highlight {
@@ -916,4 +951,54 @@ tr.guide-line-focus.guide-range-top.guide-range-bottom > td:first-child {
 /* Centered messages wrap into even lines instead of leaving a word or two alone on the last one. */
 .text-center {
   text-wrap: balance;
+}
+
+/* Linux window buttons (window-controls.tsx), drawn like the macOS traffic lights they stand in for. */
+.window-button {
+  width: 12px;
+  height: 12px;
+  padding: 0;
+  border-radius: 9999px;
+  border: 0.5px solid rgb(0 0 0 / 0.12);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: default;
+}
+.window-button svg {
+  width: 12px;
+  height: 12px;
+  opacity: 0;
+  fill: none;
+  stroke: rgb(0 0 0 / 0.55);
+  stroke-width: 1.1;
+  stroke-linecap: round;
+}
+.window-button svg .fill {
+  fill: rgb(0 0 0 / 0.55);
+  stroke: none;
+}
+.window-buttons:hover .window-button svg {
+  opacity: 1;
+}
+.window-button:active {
+  filter: brightness(0.85);
+}
+.window-button-close {
+  background: #ff5f57;
+}
+.window-button-minimize {
+  background: #febc2e;
+}
+.window-button-maximize {
+  background: #28c840;
+}
+.window-buttons-blurred:not(:hover) .window-button {
+  background: #dcdcdc;
+}
+[data-theme='dark'] .window-button {
+  border-color: rgb(255 255 255 / 0.08);
+}
+[data-theme='dark'] .window-buttons-blurred:not(:hover) .window-button {
+  background: #4a4a4a;
 }
