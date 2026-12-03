@@ -1,6 +1,6 @@
 import type { DiffLine as DiffLineType } from '@/lib/diff-parser';
 import { cn } from '../../lib/cn';
-import { getLineBg } from '../../lib/diff-utils';
+import { getGutterBg, getLineBg } from '../../lib/diff-utils';
 import { renderContent } from '../../lib/render-content';
 import { diffLineKey } from '../../lib/find';
 import type { SyntaxToken } from '../../lib/syntax-token';
@@ -45,7 +45,7 @@ export function DiffLine(props: DiffLineProps) {
   const { line, syntaxTokens, expanded, isSelected, onLineMouseDown, onLineMouseEnter, onCommentClick } = props;
 
   const side: CommentSide = line.type === 'delete' ? 'old' : 'new';
-  const gutterBg = expanded ? 'bg-diff-expanded-gutter' : '';
+  const gutterBg = expanded ? 'bg-diff-expanded-gutter' : getGutterBg(line.type);
 
   return (
     <tr className={cn('group/row code-text', expanded ? 'bg-diff-expanded-bg' : getLineBg(line.type))}>

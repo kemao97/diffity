@@ -1,7 +1,7 @@
 import { useState, useMemo } from 'react';
 import type { DiffHunk, DiffLine as DiffLineType } from '@/lib/diff-parser';
 import { cn } from '../../lib/cn';
-import { getLineBg, getChangeGroups } from '../../lib/diff-utils';
+import { getGutterBg, getLineBg, getChangeGroups } from '../../lib/diff-utils';
 import { renderContent } from '../../lib/render-content';
 import type { SyntaxToken } from '../../lib/syntax-token';
 import type { LineRenderProps } from '../comments/types';
@@ -141,7 +141,7 @@ function SplitCell(props: {
     );
   }
 
-  const bgClass = expanded ? 'bg-diff-expanded-gutter' : getCellBg(line);
+  const bgClass = expanded ? 'bg-diff-expanded-gutter' : getGutterBg(line.type);
   const contentBgClass = expanded ? 'bg-diff-expanded-bg' : getCellBg(line);
   const lineNum = side === 'left' ? line.oldLineNumber : line.newLineNumber;
   const syntaxKey = getSyntaxKey(line);

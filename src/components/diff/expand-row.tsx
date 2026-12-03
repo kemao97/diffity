@@ -9,7 +9,7 @@ interface ExpandRowProps {
   onExpand: (dir: 'up' | 'down' | 'all') => void;
 }
 
-const gutterCell = 'w-[25px] min-w-[25px] bg-diff-hunk-bg border-r border-border-muted p-0';
+const gutterCell = 'w-[25px] min-w-[25px] bg-diff-hunk-num border-r border-border-muted p-0';
 const expandBtn = 'flex items-center justify-center w-full h-6 cursor-pointer text-diff-hunk-text/70 hover:text-diff-hunk-text transition-colors';
 const expandRowClass = 'bg-diff-hunk-bg';
 

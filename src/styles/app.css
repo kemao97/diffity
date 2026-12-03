@@ -26,14 +26,17 @@
   --color-text-secondary: #4b535d;
   --color-text-muted: #646c76;
 
-  --color-diff-add-bg: #edfcf1;
+  --color-diff-add-bg: #dafbe1;
+  --color-diff-add-num: #aceebb;
   --color-diff-add-line: #d9f6e1;
-  --color-diff-add-word: #b3eac2;
-  --color-diff-del-bg: #fef1f0;
+  --color-diff-add-word: #aceebb;
+  --color-diff-del-bg: #ffebe9;
+  --color-diff-del-num: #ffcecb;
   --color-diff-del-line: #fcdfdd;
-  --color-diff-del-word: #f7bdbb;
-  --color-diff-hunk-bg: #f3f6fa;
-  --color-diff-hunk-text: #52637c;
+  --color-diff-del-word: #ffcecb;
+  --color-diff-hunk-bg: #ddf4ff;
+  --color-diff-hunk-num: #b6e3ff;
+  --color-diff-hunk-text: #59636e;
   --color-diff-expanded-bg: #f9fafc;
   --color-diff-expanded-gutter: #f3f6fa;
   --color-diff-comment-bg: #fff8d6;
@@ -54,7 +57,7 @@
   --color-modified: #9a6700;
   --color-renamed: #0969da;
   --color-diff-added: #1a7f37;
-  --color-diff-deleted: #cf222e;
+  --color-diff-deleted: #d1242f;
   --color-diff-renamed: #0969da;
 
   --color-raised: #ffffff;
@@ -118,12 +121,15 @@
   --color-text-muted: #8f8f99;
 
   --color-diff-add-bg: #182b1f;
+  --color-diff-add-num: #182b1f;
   --color-diff-add-line: #15261b;
   --color-diff-add-word: #27553a;
   --color-diff-del-bg: #2f191b;
+  --color-diff-del-num: #2f191b;
   --color-diff-del-line: #291617;
   --color-diff-del-word: #5e2629;
   --color-diff-hunk-bg: #1f2024;
+  --color-diff-hunk-num: #1f2024;
   --color-diff-hunk-text: #8e9bb2;
   --color-diff-expanded-bg: #1c1c1f;
   --color-diff-expanded-gutter: #1f2024;
@@ -172,9 +178,11 @@
 /* Colour-blind friendly diff colours: blue for added, orange for removed (GitHub's colourblind palette). */
 [data-diff-palette='colorblind'] {
   --color-diff-add-bg: #eaf5ff;
+  --color-diff-add-num: #eaf5ff;
   --color-diff-add-line: #d6ebff;
   --color-diff-add-word: #b6e3ff;
   --color-diff-del-bg: #fff4eb;
+  --color-diff-del-num: #fff4eb;
   --color-diff-del-line: #ffe5cf;
   --color-diff-del-word: #ffcf9f;
   --color-diff-added: #0969da;
@@ -184,9 +192,11 @@
 
 [data-theme='dark'][data-diff-palette='colorblind'] {
   --color-diff-add-bg: #172a3f;
+  --color-diff-add-num: #172a3f;
   --color-diff-add-line: #14243a;
   --color-diff-add-word: #1f4a78;
   --color-diff-del-bg: #33200f;
+  --color-diff-del-num: #33200f;
   --color-diff-del-line: #2c1c0e;
   --color-diff-del-word: #6b3a12;
   --color-diff-added: #58a6ff;

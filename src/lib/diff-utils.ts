@@ -27,6 +27,17 @@ export function getLineBg(type: string): string {
   }
 }
 
+export function getGutterBg(type: string): string {
+  switch (type) {
+    case 'add':
+      return 'bg-diff-add-num';
+    case 'delete':
+      return 'bg-diff-del-num';
+    default:
+      return 'bg-bg';
+  }
+}
+
 const LOCK_FILES = new Set([
   'package-lock.json',
   'pnpm-lock.yaml',
