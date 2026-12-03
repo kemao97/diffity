@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router';
 import { cn } from '../../lib/cn';
-import { modKey } from '../../lib/platform';
+import { fileManagerName, modKey } from '../../lib/platform';
 import type { Task } from '../../lib/types';
 import { buttonOutline } from '../../components/ui/button-styles';
-import { ChevronDownIcon, GitBranchIcon, HomeIcon, PlusIcon, TrashIcon } from '../../components/ui/icon';
+import { ChevronDownIcon, CopyIcon, EditorIcon, FolderSimpleIcon, GitBranchIcon, HomeIcon, PlusIcon, RevealIcon, TerminalIcon, TrashIcon } from '../../components/ui/icon';
 import { MenuItem, MenuLabel, MenuSeparator, Popover, useMenu } from '../../components/ui/popover';
 import { ConfirmDialog } from '../../components/ui/confirm-dialog';
 import { repoBase } from '../../hooks/use-repo';
@@ -12,11 +12,13 @@ import { lastLocationFor } from '../../lib/repo-locations';
 import { toast } from 'sonner';
 import * as tauri from '../../lib/tauri';
 import { queryClient } from '../../lib/query-client';
-import { guessBaseBranch, useBranches, useGitStatus, useWorktrees } from '../../hooks/use-repo-state';
+import { guessBaseBranch, useBranches, useWorktrees } from '../../hooks/use-repo-state';
 import { shortPath } from '../welcome/recent-repos';
+import { copyWorktreePath, openWorktreeInEditor, openWorktreeInTerminal, revealWorktree } from './worktree-location';
 import { openNewTask } from './new-task-store';
 import { TaskStatusIcon } from './task-status';
-import { archiveMessage, archiveTask, isBusy, restoreTask, useArchiveCommand, sortTasks, statusLabel, TASKS_KEY, useRepoTasks, useTaskStatuses, type TaskStatus } from './tasks';
+import { RemoveWorktreeDialog } from './remove-worktree';
+import { archiveMessage, archiveTask, isBusy, isPrTask, prSubtitle, restoreTask, useArchiveCommand, sortTasks, statusLabel, taskTitle, TASKS_KEY, usePrWorktreeInfo, useRepoTasks, useTaskStatuses, type TaskStatus } from './tasks';
 
 /** Where opening a task lands: a fresh round opens on just what changed since your last review. */
 export function taskLocation(task: Task): string {
@@ -48,6 +50,9 @@ function crumbStatus(task: Task, status: TaskStatus): string | null {
 
 function TaskRow(props: { task: Task; status: TaskStatus; current: boolean; onOpen: () => void }) {
   const { task, status, current, onOpen } = props;
+  const { data: pr } = usePrWorktreeInfo(task);
+  const prTask = isPrTask(task);
+  const subtitle = prTask ? prSubtitle(task, pr?.headLabel) : task.branch;
 
   return (
     <button
@@ -58,15 +63,15 @@ function TaskRow(props: { task: Task; status: TaskStatus; current: boolean; onOp
     >
       <span className="flex w-4 justify-center shrink-0"><TaskStatusIcon status={status} /></span>
       <span className="flex flex-col min-w-0 flex-1">
-        <span className="truncate text-[13px] leading-[18px] text-text">{task.title}</span>
-        <span className="truncate text-xs leading-4 text-text-muted font-mono">{task.branch}</span>
+        <span className="truncate text-[13px] leading-[18px] text-text" title={taskTitle(task)}>{taskTitle(task)}</span>
+        <span className="truncate text-xs leading-4 text-text-muted font-mono" title={subtitle}>{subtitle}</span>
       </span>
-      <span className="shrink-0 text-xs text-text-muted">{task.rounds > 0 && status === 'idle' ? `${task.rounds} round${task.rounds === 1 ? '' : 's'}` : statusLabel(task, status)}</span>
+      <span className="shrink-0 text-xs text-text-muted">{prTask && status === 'idle' ? 'In worktree' : task.rounds > 0 && status === 'idle' ? `${task.rounds} round${task.rounds === 1 ? '' : 's'}` : statusLabel(task, status)}</span>
     </button>
   );
 }
 
-/** The task crumb: which task (or your own checkout) you're looking at, and a switcher between them. */
+/** The workspace crumb: which task (or your own copy of the repo) you're looking at, and a switcher between them. Never the branch. */
 export function TaskMenu(props: { repoPath: string; task: Task | null }) {
   const { repoPath, task } = props;
   const navigate = useNavigate();
@@ -95,8 +100,10 @@ export function TaskMenu(props: { repoPath: string; task: Task | null }) {
   };
   const parentName = parentPath.split('/').filter(Boolean).pop() ?? parentPath;
   const archiveCommand = useArchiveCommand(parentPath);
-  const { data: checkoutStatus } = useGitStatus();
-  const crumbNote = task && currentStatus ? crumbStatus(task, currentStatus) : checkoutStatus?.branch ?? null;
+  const removeLabel = task && isPrTask(task)
+    ? busy ? 'Remove worktree… (stop the agent first)' : 'Remove worktree…'
+    : busy ? 'Archive this task… (stop the agent first)' : 'Archive this task…';
+  const crumbNote = task && currentStatus ? crumbStatus(task, currentStatus) : null;
 
   if (!task && tasks.length === 0) {
     return null;
@@ -114,15 +121,15 @@ export function TaskMenu(props: { repoPath: string; task: Task | null }) {
         onClick={menu.toggle}
         aria-haspopup="menu"
         aria-expanded={menu.open}
-        title={task ? `${task.title}\n${task.branch}` : 'Your checkout · switch to a task'}
+        title={task ? (isPrTask(task) ? taskTitle(task) : `${taskTitle(task)}\n${task.branch}`) : `Your copy · ${shortPath(parentPath)}\nSwitch to a task`}
         className={cn(
           buttonOutline,
           'shrink min-w-[88px] max-w-[440px] @max-4xl/titlebar:max-w-[300px] @max-3xl/titlebar:max-w-[220px] pl-2.5 pr-2 gap-1.5',
           menu.open && 'bg-control-hover',
         )}
       >
-        {currentStatus ? <TaskStatusIcon status={currentStatus} /> : <GitBranchIcon size="sm" className="shrink-0 text-text-secondary" />}
-        <span className="truncate font-medium">{task ? task.title : 'Your checkout'}</span>
+        {currentStatus ? <TaskStatusIcon status={currentStatus} /> : <FolderSimpleIcon size="sm" className="shrink-0 text-text-secondary" />}
+        <span className="truncate font-medium">{task ? taskTitle(task) : 'Your copy'}</span>
         {crumbNote && <span className="shrink-0 text-xs text-text-muted @max-4xl/titlebar:hidden">{crumbNote}</span>}
         <ChevronDownIcon size="xs" className="shrink-0 text-text-secondary" />
       </button>
@@ -142,7 +149,7 @@ export function TaskMenu(props: { repoPath: string; task: Task | null }) {
             })}
           />
         ))}
-        <MenuLabel>Your checkout</MenuLabel>
+        <MenuLabel>Your copy</MenuLabel>
         <button
           role="menuitem"
           onClick={run(() => {
@@ -153,12 +160,13 @@ export function TaskMenu(props: { repoPath: string; task: Task | null }) {
           aria-current={!task ? 'true' : undefined}
           className={cn('flex items-center gap-2.5 w-full min-h-10 px-2.5 py-1 rounded-md text-left hover:bg-hover transition-colors cursor-pointer', !task && 'bg-selected')}
         >
-          <span className="flex w-4 justify-center shrink-0 text-text-secondary"><GitBranchIcon size="sm" /></span>
+          <span className="flex w-4 justify-center shrink-0 text-text-secondary"><FolderSimpleIcon size="sm" /></span>
           <span className="flex flex-col min-w-0 flex-1">
-            <span className="truncate text-[13px] leading-[18px] text-text">{parentName}</span>
-            <span className="truncate text-xs leading-4 text-text-muted">{shortPath(parentPath)}</span>
+            <span className="truncate text-[13px] leading-[18px] text-text" title={parentName}>{parentName}</span>
+            <span className="truncate text-xs leading-4 text-text-muted" title={parentPath}>{shortPath(parentPath)}</span>
           </span>
         </button>
+        <p className="px-2.5 pt-1 pb-1.5 text-xs leading-4 text-text-muted">Tasks run in their own copy of the repo, so your files stay as they are.</p>
         {others.length > 0 && <MenuLabel>Other worktrees</MenuLabel>}
         {others.map((tree) => (
           <div key={tree.path} className="flex items-center gap-2.5 w-full min-h-10 px-2.5 py-1 rounded-md">
@@ -176,16 +184,35 @@ export function TaskMenu(props: { repoPath: string; task: Task | null }) {
         ))}
         <MenuSeparator />
         <MenuItem icon={<HomeIcon size="sm" />} label="All tasks on Home" onSelect={run(() => navigate(`${repoBase(parentPath)}/overview`))} />
+        {task && isPrTask(task) && (
+          <>
+            <MenuItem icon={<EditorIcon size="sm" />} label="Open in editor" onSelect={run(() => openWorktreeInEditor(task))} />
+            <MenuItem icon={<TerminalIcon size="sm" />} label="Open in terminal" onSelect={run(() => openWorktreeInTerminal(task))} />
+            <MenuItem icon={<RevealIcon size="sm" />} label={`Reveal in ${fileManagerName}`} onSelect={run(() => revealWorktree(task))} />
+            <MenuItem icon={<CopyIcon size="sm" />} label="Copy path" onSelect={run(() => copyWorktreePath(task))} />
+          </>
+        )}
         {task && (
           <MenuItem
             icon={<TrashIcon size="sm" />}
-            label={busy ? 'Archive this task… (stop the agent first)' : 'Archive this task…'}
+            label={removeLabel}
             disabled={busy}
             onSelect={run(() => setConfirming(task))}
           />
         )}
       </Popover>
-      {confirming && (
+      {confirming && isPrTask(confirming) && (
+        <RemoveWorktreeDialog
+          task={confirming}
+          onClose={() => setConfirming(null)}
+          onRemoved={() => {
+            if (confirming.id === task?.id) {
+              navigate(`${repoBase(confirming.repoPath)}/overview`);
+            }
+          }}
+        />
+      )}
+      {confirming && !isPrTask(confirming) && (
         <ConfirmDialog
           title={`Archive “${confirming.title}”?`}
           message={archiveMessage(confirming, shortPath(confirming.path), archiveCommand)}

@@ -2,7 +2,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { emitTo } from '@tauri-apps/api/event';
 import { hashString } from './hash';
-import { isTauri } from './platform';
+import { isLinux, isTauri } from './platform';
 
 /** Asks a repository's window to show a route (a link with a PR, ref or file, opened while that window was already open). */
 export const NAVIGATE_EVENT = 'navigate-to';
@@ -35,18 +35,26 @@ export async function openRepoInNewWindow(path: string, extra?: Record<string, s
     minHeight: 600,
     titleBarStyle: 'overlay',
     hiddenTitle: true,
+    decorations: !isLinux,
     backgroundColor: currentBackground(),
+    visible: false,
   });
 }
 
 const WINDOW_BACKGROUNDS = {
-  light: '#ffffff',
-  dark: '#171717',
+  light: '#eaecef',
+  dark: '#0e0e10',
 } as const;
 
 function currentBackground() {
   const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
   return isDark ? WINDOW_BACKGROUNDS.dark : WINDOW_BACKGROUNDS.light;
+}
+
+export async function showWindow() {
+  const current = getCurrentWindow();
+  await current.setBackgroundColor(currentBackground()).catch(() => {});
+  await current.show().catch(() => {});
 }
 
 export function syncWindowBackground(theme: keyof typeof WINDOW_BACKGROUNDS) {

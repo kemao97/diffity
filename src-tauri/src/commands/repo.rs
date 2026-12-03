@@ -45,6 +45,12 @@ pub async fn repo_remote_urls(path: String) -> Result<Vec<String>, AppError> {
     .await
 }
 
+/// The logo the project at `path` ships, as a `data:` URL, to show on the rail.
+#[tauri::command]
+pub async fn project_icon(path: String) -> Result<Option<String>, AppError> {
+    blocking(move || Ok(crate::core::project_icon::find(Path::new(&path)))).await
+}
+
 #[tauri::command]
 pub async fn recent_repos(state: State<'_, AppState>) -> Result<Vec<RecentRepo>, AppError> {
     let repos = state.store.recent_repos(30)?;
@@ -55,10 +61,11 @@ pub async fn recent_repos(state: State<'_, AppState>) -> Result<Vec<RecentRepo>,
 }
 
 /// Settings that only cache data, dropped by a reset: the model lists and hidden recent projects.
-const CACHE_SETTINGS: [&str; 4] = [
+const CACHE_SETTINGS: [&str; 5] = [
     "agent.claude.models",
     "agent.codex.models",
     "agent.opencode.models",
+    "agent.pi.models",
     "welcome.hiddenRepos",
 ];
 
@@ -121,8 +128,18 @@ pub async fn list_branches(repo_path: String) -> Result<Vec<Branch>, AppError> {
 }
 
 #[tauri::command]
-pub async fn list_worktrees(repo_path: String) -> Result<Vec<Worktree>, AppError> {
-    blocking(move || git::list_worktrees(Path::new(&repo_path))).await
+pub async fn parent_branch(repo_path: String, trunk: String) -> Result<Option<String>, AppError> {
+    blocking(move || git::parent_branch(Path::new(&repo_path), &trunk)).await
+}
+
+#[tauri::command]
+pub async fn list_worktrees(state: State<'_, AppState>, repo_path: String) -> Result<Vec<Worktree>, AppError> {
+    let copies = state.review_copies_root.clone();
+    blocking(move || {
+        let trees = git::list_worktrees(Path::new(&repo_path))?;
+        Ok(trees.into_iter().filter(|tree| !crate::core::review_copy::is_copy(&copies, Path::new(&tree.path))).collect())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -155,6 +172,31 @@ pub async fn open_in_editor(
         None => state.store.get_setting("editor")?,
     };
     blocking(move || editor::open_in_editor(Path::new(&repo_path), &path, line, editor.as_deref())).await
+}
+
+#[tauri::command]
+pub async fn open_in_terminal(path: String) -> Result<(), AppError> {
+    let dir = std::path::PathBuf::from(&path);
+    if !dir.is_dir() {
+        return Err(AppError::not_found(format!("{path} not found")));
+    }
+    let mut command = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        c.args(["-a", "Terminal"]).arg(&dir);
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "cmd"]).current_dir(&dir);
+        c
+    } else {
+        let mut c = std::process::Command::new("x-terminal-emulator");
+        c.current_dir(&dir);
+        c
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| AppError::new("terminal", format!("Could not open a terminal: {error}")))
 }
 
 #[tauri::command]

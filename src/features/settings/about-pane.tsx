@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { getTauriVersion, getVersion } from '@tauri-apps/api/app';
-import { isDevBuild, isTauri } from '../../lib/platform';
+import { isDevBuild, isMac, isTauri, keychainName } from '../../lib/platform';
 import { BrandLogo } from '../../components/icons/brand-logo';
 import { PreferencesGroup, PreferencesPane, PreferencesRow, SettingsButton } from './preferences';
 import { reportIssue } from '../../lib/report-issue';
@@ -72,7 +72,7 @@ export function AboutPane() {
         <BrandLogo className="h-10 w-10 shrink-0" />
         <div>
           <div className="text-[15px] font-semibold text-text">{isDevBuild ? 'Diffity Dev' : 'Diffity'}</div>
-          <div className="text-xs text-text-muted">Review code changes with Claude Code or Codex, locally.</div>
+          <div className="text-xs text-text-muted">Review code changes with Claude Code, Codex, OpenCode or Pi, locally.</div>
         </div>
       </div>
       <PreferencesGroup label="Version">
@@ -94,8 +94,8 @@ export function AboutPane() {
       </PreferencesGroup>
       <PreferencesGroup label="Your data">
         <p className="pt-1.5 text-[12px] leading-relaxed text-text-secondary">
-          Comments, reviews and settings live in a local database on this Mac. GitHub tokens are kept in the macOS
-          keychain, or read from the GitHub CLI.
+          Comments, reviews and settings live in a local database on this {isMac ? 'Mac' : 'computer'}. GitHub tokens
+          are kept in the {keychainName}, or read from the GitHub CLI.
         </p>
       </PreferencesGroup>
     </PreferencesPane>

@@ -1,3 +1,4 @@
+import { KeyLabel } from '../../components/ui/key-label';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useQuery } from '@tanstack/react-query';
@@ -8,8 +9,9 @@ import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { cn } from '../../lib/cn';
 import * as tauri from '../../lib/tauri';
 import { commitRef, errorMessage, openInEditor } from '../../lib/api';
-import { reportIssue } from '../../lib/report-issue';
-import { modKey } from '../../lib/platform';
+import { openFeedback } from '../feedback/feedback-dialog';
+import { starDiffity } from '../feedback/star-prompt';
+import { fileManagerName, modKey } from '../../lib/platform';
 import { shortcutHint } from '../../lib/shortcuts';
 import { setWrapLines, useTypography } from '../../lib/typography';
 import { KeyCaps } from '../../components/ui/key-caps';
@@ -20,17 +22,19 @@ import { isOpenThread, useRepoThreads } from '../../hooks/use-repo-threads';
 import { openComments, openSettings, openShortcuts, openWhatsNew, toggleSidebar } from '../../lib/ui-store';
 import { goToThread } from '../../lib/thread-location';
 import { treePathsOptions } from '../../queries/tree';
-import { openRepoAt, shortPath, useRecentRepos } from '../welcome/recent-repos';
-import { lastLocationFor } from '../../lib/repo-locations';
+import { shortPath, useRecentRepos } from '../welcome/recent-repos';
+import { switchToProject } from '../welcome/resume';
 import { usePullRequests } from '../pr/pull-requests-dialog';
-import { checkoutPullRequest } from '../pr/pr-checkout';
+import { openPullRequestIn } from '../pr/pr-checkout';
 import { prDiffRef } from '../../components/layout/ref-menu';
 import {
   AlertCircleIcon, ChangesIcon, CommentIcon, EditorIcon, FetchIcon, FileIcon, FilesIcon, GitCommitIcon, GitPullRequestIcon,
-  HistoryIcon, HomeIcon, KeyboardIcon, MoonIcon, WrapIcon, SparkleIcon, PullIcon, PushIcon, RefreshIcon, RevealIcon, SearchIcon, SettingsIcon, SidebarIcon,
+  HistoryIcon, HomeIcon, KeyboardIcon, MoonIcon, WrapIcon, SparkleIcon, PullIcon, PushIcon, RefreshIcon, RevealIcon, SearchIcon, SettingsIcon, SidebarIcon, StarIcon,
 } from '../../components/ui/icon';
 import { checkForUpdatesAndTell } from '../updates/updater';
-import { openActivity, openActivityHistory } from '../claude/run-activity';
+import { runViewLabel } from '../claude/claude-runner';
+import { openClaudeHistory, openClaudePanel } from '../claude/panel-store';
+import { summarizeGitOp, type GitOp } from '../../lib/git-op-summary';
 import {
   closePalette, fuzzyScore, recentActionIds, recentFiles, rememberAction, rememberFile, usePalette,
   type PaletteAction, type PaletteMode,
@@ -45,14 +49,15 @@ interface Item extends PaletteAction {
 
 const GROUP_ORDER = ['Recent', 'Files in this view', 'Actions', 'View', 'Go to', 'Projects', 'Pull requests', 'Recent commits', 'Comments', 'All files'];
 
-function runGit(label: string, run: () => Promise<{ ok: boolean; output: string }>) {
+function runGit(op: GitOp, label: string, run: () => Promise<{ ok: boolean; output: string }>) {
   const id = toast.loading(`${label}…`);
   run().then((result) => {
+    const description = summarizeGitOp(op, result.ok, result.output);
     if (result.ok) {
-      toast.success(`${label} done`, { id, description: result.output || undefined });
+      toast.success(`${label} done`, { id, description });
       return;
     }
-    toast.error(`${label} failed`, { id, description: result.output });
+    toast.error(`${label} failed`, { id, description });
   }, (error) => toast.error(`${label} failed`, { id, description: tauri.errorMessage(error) }));
 }
 
@@ -66,19 +71,21 @@ function useGlobalActions(): PaletteAction[] {
     { id: 'go-changes', title: 'Uncommitted changes', group: 'Go to', icon: <ChangesIcon size="sm" />, run: () => nav.toDiff('work') },
     { id: 'go-files', title: 'Browse files', group: 'Go to', icon: <FilesIcon size="sm" />, run: () => nav.toTree() },
     { id: 'comments', title: 'Show all comments', group: 'Go to', hint: shortcutHint('comments'), icon: <CommentIcon size="sm" />, run: openComments },
-    { id: 'agent-activity', title: 'Show agent activity', group: 'Go to', keywords: 'claude codex opencode review thinking tools transcript', icon: <SparkleIcon size="sm" />, run: openActivity },
-    { id: 'agent-history', title: 'Show agent history', group: 'Go to', keywords: 'claude codex opencode past runs previous activity', icon: <HistoryIcon size="sm" />, run: openActivityHistory },
+    { id: 'agent-activity', title: 'Chat with the agent', group: 'Go to', hint: shortcutHint('agent-activity'), keywords: 'claude codex opencode chat ask activity review thinking tools transcript', icon: <SparkleIcon size="sm" />, run: openClaudePanel },
+    { id: 'agent-history', title: 'Show agent history', group: 'Go to', keywords: 'claude codex opencode past runs previous activity', icon: <HistoryIcon size="sm" />, run: openClaudeHistory },
     { id: 'toggle-sidebar', title: 'Toggle sidebar', group: 'View', hint: shortcutHint('toggle-sidebar'), icon: <SidebarIcon size="sm" />, run: toggleSidebar },
     { id: 'toggle-theme', title: theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme', group: 'View', keywords: 'theme dark light appearance', icon: <MoonIcon size="sm" />, run: toggleTheme },
     { id: 'toggle-wrap', title: wrapLines ? 'Stop wrapping long lines' : 'Wrap long lines', group: 'View', keywords: 'wrap word wrap nowrap horizontal scroll lines', icon: <WrapIcon size="sm" />, run: () => setWrapLines(!wrapLines) },
-    { id: 'fetch', title: 'Fetch', group: 'Actions', keywords: 'git remote', icon: <FetchIcon size="sm" />, run: () => runGit('Fetch', () => tauri.gitFetch(nav.repoPath)) },
-    { id: 'pull', title: 'Pull', group: 'Actions', keywords: 'git', icon: <PullIcon size="sm" />, run: () => runGit('Pull', () => tauri.gitPull(nav.repoPath)) },
-    { id: 'push', title: 'Push', group: 'Actions', keywords: 'git publish', icon: <PushIcon size="sm" />, run: () => runGit('Push', () => tauri.gitPush(nav.repoPath)) },
+    { id: 'fetch', title: 'Fetch', group: 'Actions', keywords: 'git remote', icon: <FetchIcon size="sm" />, run: () => runGit('fetch', 'Fetch', () => tauri.gitFetch(nav.repoPath)) },
+    { id: 'pull', title: 'Pull', group: 'Actions', keywords: 'git', icon: <PullIcon size="sm" />, run: () => runGit('pull', 'Pull', () => tauri.gitPull(nav.repoPath)) },
+    { id: 'push', title: 'Push', group: 'Actions', keywords: 'git publish', icon: <PushIcon size="sm" />, run: () => runGit('push', 'Push', () => tauri.gitPush(nav.repoPath)) },
     { id: 'open-editor', title: 'Open repository in editor', group: 'Actions', icon: <EditorIcon size="sm" />, run: () => { openInEditor('').catch((error) => toast.error('Could not open the editor', { description: errorMessage(error) })); } },
-    { id: 'reveal', title: 'Reveal in Finder', group: 'Actions', icon: <RevealIcon size="sm" />, run: () => { revealItemInDir(nav.repoPath).catch(() => undefined); } },
+    { id: 'reveal', title: `Reveal in ${fileManagerName}`, group: 'Actions', icon: <RevealIcon size="sm" />, run: () => { revealItemInDir(nav.repoPath).catch(() => undefined); } },
     { id: 'settings', title: 'Settings', group: 'Actions', hint: shortcutHint('settings'), icon: <SettingsIcon size="sm" />, run: openSettings },
     { id: 'shortcuts', title: 'Keyboard shortcuts', group: 'Actions', hint: shortcutHint('shortcuts'), icon: <KeyboardIcon size="sm" />, run: openShortcuts },
-    { id: 'report-issue', title: 'Report an issue…', group: 'Actions', keywords: 'bug feedback github idea feature request help', icon: <AlertCircleIcon size="sm" />, run: reportIssue },
+    { id: 'send-feedback', title: 'Send feedback…', group: 'Actions', keywords: 'idea feature request suggestion github help', icon: <CommentIcon size="sm" />, run: () => openFeedback('idea') },
+    { id: 'report-issue', title: 'Report a bug…', group: 'Actions', keywords: 'bug issue problem crash github help', icon: <AlertCircleIcon size="sm" />, run: () => openFeedback('bug') },
+    { id: 'star', title: 'Star Diffity on GitHub', group: 'Actions', keywords: 'star github support open source', icon: <StarIcon size="sm" />, run: () => { void starDiffity(); } },
     { id: 'check-updates', title: 'Check for updates…', group: 'Actions', keywords: 'update upgrade new version release', icon: <RefreshIcon size="sm" />, run: () => { void checkForUpdatesAndTell(); } },
     { id: 'whats-new', title: 'What’s new in Diffity', group: 'Actions', keywords: 'release notes changelog updates new features version', icon: <SparkleIcon size="sm" />, run: openWhatsNew },
   ], [nav, theme, toggleTheme, wrapLines]);
@@ -96,7 +103,7 @@ export function CommandPalette() {
 function PaletteBody(props: { mode: PaletteMode }) {
   const { mode } = props;
   const [query, setQuery] = useState('');
-  const [active, setActive] = useState(0);
+  const [activeId, setActiveId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
@@ -202,14 +209,7 @@ function PaletteBody(props: { mode: PaletteMode }) {
           group: 'Projects',
           icon: <span className="inline-flex items-center justify-center w-4 h-4 rounded bg-fill text-[8px] font-semibold text-text-secondary">{repo.name.slice(0, 2).toUpperCase()}</span>,
           detail: <span className="font-mono text-[11px] text-text-muted">{shortPath(repo.path)}</span>,
-          run: () => {
-            const last = lastLocationFor(repo.path);
-            if (last) {
-              navigate(last);
-              return;
-            }
-            void openRepoAt(repo.path, navigate);
-          },
+          run: () => void switchToProject(repo.path, navigate),
         }, `${repo.name} ${repo.path}`);
       }
       if (details) {
@@ -224,8 +224,8 @@ function PaletteBody(props: { mode: PaletteMode }) {
           title: `#${pr.number} · ${pr.title}`,
           group: 'Pull requests',
           icon: <GitPullRequestIcon size="sm" className={pr.isDraft ? 'text-text-muted' : 'text-added'} />,
-          detail: <span className="text-[11px] text-text-muted">check out · {pr.author}</span>,
-          run: () => void checkoutPullRequest(nav.repoPath, `#${pr.number}`, nav),
+          detail: <span className="text-[11px] text-text-muted">{pr.author}</span>,
+          run: () => void openPullRequestIn(nav.repoPath, `#${pr.number}`, nav),
         }, `pr ${pr.number} ${pr.title} ${pr.author}`);
       }
       for (const commit of commits?.commits ?? []) {
@@ -244,7 +244,7 @@ function PaletteBody(props: { mode: PaletteMode }) {
           title: thread.excerpt || 'Comment',
           group: 'Comments',
           icon: <CommentIcon size="sm" className={thread.authorType === 'agent' ? 'text-claude' : undefined} />,
-          detail: <span className="font-mono text-[11px] text-text-muted truncate max-w-[220px]">{thread.filePath.split('/').pop()} · {thread.refLabel}</span>,
+          detail: <span className="font-mono text-[11px] text-text-muted truncate max-w-[220px]">{thread.filePath.split('/').pop()} · {runViewLabel(nav.repoPath, thread.ref)}</span>,
           run: () => goToThread(nav.repoPath, { ref: thread.ref, threadId: thread.id }),
         }, `${thread.excerpt} ${thread.filePath} ${thread.authorName}`);
       }
@@ -281,11 +281,15 @@ function PaletteBody(props: { mode: PaletteMode }) {
     return groups;
   }, [items, query, mode]);
 
-  const flatItems = grouped.flatMap((group) => group.items);
+  const flatItems = useMemo(() => grouped.flatMap((group) => group.items), [grouped]);
 
   useEffect(() => {
-    setActive(0);
+    setActiveId(null);
   }, [query, mode]);
+
+  const found = activeId === null ? -1 : flatItems.findIndex((item) => item.id === activeId);
+  const active = found >= 0 ? found : 0;
+  const moveTo = (index: number) => setActiveId(flatItems[index]?.id ?? null);
 
   useEffect(() => {
     listRef.current?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' });
@@ -333,12 +337,12 @@ function PaletteBody(props: { mode: PaletteMode }) {
               }
               if (event.key === 'ArrowDown' || (event.key === 'n' && event.ctrlKey)) {
                 event.preventDefault();
-                setActive((value) => Math.min(value + 1, flatItems.length - 1));
+                moveTo(Math.min(active + 1, flatItems.length - 1));
                 return;
               }
               if (event.key === 'ArrowUp' || (event.key === 'p' && event.ctrlKey)) {
                 event.preventDefault();
-                setActive((value) => Math.max(value - 1, 0));
+                moveTo(Math.max(active - 1, 0));
                 return;
               }
               if (mode === 'files' && flatItems[active]) {
@@ -362,7 +366,7 @@ function PaletteBody(props: { mode: PaletteMode }) {
           <kbd className="text-[11px] text-text-muted">esc</kbd>
         </div>
         <div ref={listRef} className="flex-1 min-h-0 overflow-y-auto p-1.5">
-          {flatItems.length === 0 && <div className="px-3 py-6 text-center text-[13px] text-text-muted">No matches</div>}
+          {flatItems.length === 0 && !(mode === 'files' && tree === undefined) && <div className="px-3 py-6 text-center text-[13px] text-text-muted">No matches</div>}
           {grouped.map((group) => (
             <div key={group.group} className="pb-1">
               <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-text-muted">{group.group}</div>
@@ -373,7 +377,7 @@ function PaletteBody(props: { mode: PaletteMode }) {
                   <button
                     key={item.id}
                     data-active={current === active}
-                    onMouseMove={() => setActive(current)}
+                    onMouseMove={() => moveTo(current)}
                     onClick={(event) => choose(item, event.metaKey || event.ctrlKey)}
                     className={cn('flex items-center gap-2.5 w-full h-9 px-2.5 rounded-md text-left cursor-pointer', current === active ? 'bg-selected' : 'hover:bg-hover')}
                   >
@@ -389,9 +393,15 @@ function PaletteBody(props: { mode: PaletteMode }) {
         </div>
         <div className="flex items-center gap-4 h-8 px-4 border-t border-overlay-border text-[11px] text-text-muted">
           <span>↑↓ to move</span>
-          <span>↵ to open</span>
-          {mode === 'files' && <span>{modKey}↵ open in editor · {shortcutHint('copy-path')} path · {shortcutHint('copy-contents')} contents</span>}
-          <span className="ml-auto">{shortcutHint('palette')} everything · {shortcutHint('go-to-file')} files · {shortcutHint('palette-actions')} actions</span>
+          <span className="inline-flex items-center gap-1"><KeyLabel keys="↵" /> to open</span>
+          {mode === 'files' && (
+            <span className="inline-flex items-center gap-1">
+              <KeyLabel keys={`${modKey}↵`} /> open in editor · <KeyLabel keys={shortcutHint('copy-path')} /> path · <KeyLabel keys={shortcutHint('copy-contents')} /> contents
+            </span>
+          )}
+          <span className="ml-auto inline-flex items-center gap-1">
+            <KeyLabel keys={shortcutHint('palette')} /> everything · <KeyLabel keys={shortcutHint('go-to-file')} /> files · <KeyLabel keys={shortcutHint('palette-actions')} /> actions
+          </span>
         </div>
       </div>
     </div>,

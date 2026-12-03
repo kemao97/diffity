@@ -1,6 +1,8 @@
 import { useEffect, type ReactNode } from 'react';
+import { useLocation } from 'react-router';
 import { cn } from '../../lib/cn';
-import { isMac, isTauri, modKey } from '../../lib/platform';
+import { fileManagerName, isLinux, isMac, isTauri, modKey } from '../../lib/platform';
+import { chord } from '../../lib/shortcuts';
 import { toggleSidebar, useUi } from '../../lib/ui-store';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { toast } from 'sonner';
@@ -13,6 +15,7 @@ import { useInsideRail } from './activity-rail';
 import { repoBase, useRepoNav } from '../../hooks/use-repo';
 import { useRepoTasks, useTaskForPath } from '../../features/tasks/tasks';
 import { TaskMenu } from '../../features/tasks/task-menu';
+import { RepoBadge } from '../../features/welcome/repo-badge';
 import { openNewTask } from '../../features/tasks/new-task-store';
 
 interface TitleBarProps {
@@ -21,7 +24,8 @@ interface TitleBarProps {
   sidebarToggle?: boolean;
 }
 
-export const hasOverlayTitleBar = isTauri && isMac;
+/** The window buttons sit over the title bar's left end: macOS's traffic lights, or ours on Linux (window-controls.tsx). */
+export const hasOverlayTitleBar = isTauri && (isMac || isLinux);
 
 export function useSidebarShortcut() {
   const nav = useRepoNav();
@@ -129,12 +133,12 @@ function RepoCrumb(props: { name: string; path?: string; homePath: string; compa
         )}
         title={`${name}: Home, switch project, open in editor${path ? `\n${path}` : ''}`}
       >
-        <HomeIcon size="sm" className="shrink-0 text-text-muted group-hover/crumb:text-text-secondary transition-colors" />
+        <RepoBadge name={homePath.split('/').filter(Boolean).pop() ?? name} path={homePath} solid className="w-4 h-4 rounded text-[8px]" />
         <span className={cn('truncate', compact && '@max-4xl/titlebar:sr-only')}>{name}</span>
         <ChevronDownIcon size="xs" className="shrink-0 text-text-muted" />
       </button>
       <Popover open={menu.open} onClose={menu.close} anchorRef={menu.anchorRef} width={240}>
-        <MenuItem icon={<HomeIcon size="sm" />} label="Home" hint={`${modKey}⇧H`} onSelect={run(toHome)} />
+        <MenuItem icon={<HomeIcon size="sm" />} label="Home" hint={chord('H', { shift: true })} onSelect={run(toHome)} />
         <MenuItem icon={<PlusIcon size="sm" />} label="New task…" hint={`${modKey}N`} onSelect={run(() => openNewTask(homePath))} />
         <MenuItem icon={<SwapIcon size="sm" />} label="Switch project…" hint={`${modKey}O`} onSelect={run(openQuickOpen)} />
         <MenuSeparator />
@@ -147,7 +151,7 @@ function RepoCrumb(props: { name: string; path?: string; homePath: string; compa
         />
         <MenuItem
           icon={<RevealIcon size="sm" />}
-          label="Reveal in Finder"
+          label={`Reveal in ${fileManagerName}`}
           onSelect={run(() => {
             revealItemInDir(path ?? nav.repoPath).catch(() => undefined);
           })}
@@ -172,6 +176,30 @@ function Slash() {
   return <span aria-hidden className="shrink-0 px-0.5 text-text-muted/60 select-none">/</span>;
 }
 
+/** The project's home, right before its name; shown selected while you're on it. */
+function HomeButton(props: { homePath: string }) {
+  const { homePath } = props;
+  const nav = useRepoNav();
+  const location = useLocation();
+  const home = `${repoBase(homePath)}/overview`;
+  const here = location.pathname === home;
+
+  return (
+    <button
+      onClick={() => nav.navigate(home)}
+      title={`Home (${chord('H', { shift: true })})`}
+      aria-label="Home"
+      aria-current={here ? 'page' : undefined}
+      className={cn(
+        'w-7 h-7 shrink-0 inline-flex items-center justify-center rounded-md transition-colors cursor-pointer',
+        here ? 'bg-hover text-text' : 'text-text-secondary hover:text-text hover:bg-hover',
+      )}
+    >
+      <HomeIcon size="md" />
+    </button>
+  );
+}
+
 export function Breadcrumb(props: { name: string | null | undefined; path?: string; children?: ReactNode }) {
   const { name, path, children } = props;
   const nav = useRepoNav();
@@ -184,6 +212,7 @@ export function Breadcrumb(props: { name: string | null | undefined; path?: stri
   }
   return (
     <nav aria-label="Breadcrumb" data-tauri-drag-region className="flex items-center gap-1 min-w-0 shrink">
+      <HomeButton homePath={homePath} />
       <RepoCrumb name={shownName} path={task ? homePath : path} homePath={homePath} compact={!!task} />
       <TaskCrumb repoPath={nav.repoPath} />
       {children && (

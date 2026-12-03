@@ -39,6 +39,8 @@ const NAMED_TOOLS: Record<string, string> = {
   Agent: 'Started a subagent',
   WebSearch: 'Searched the web',
   WebFetch: 'Fetched a page',
+  codemode: 'Ran a tool script',
+  tool_search: 'Loaded tools',
 };
 
 const PLACEHOLDERS: Record<string, string> = {
@@ -49,7 +51,7 @@ const PLACEHOLDERS: Record<string, string> = {
   Write: 'Writing a file',
 };
 
-const PATH_VERBS = ['Read', 'Write', 'Edit', 'Delete', 'Move', 'View', 'Create'];
+const PATH_VERBS = ['Read', 'Write', 'Edit', 'Delete', 'Move', 'View', 'Create', 'List'];
 
 function humanize(name: string) {
   const words = name.replace(/[_-]+/g, ' ').replace(/([a-z])([A-Z])/g, '$1 $2').trim().toLowerCase();
@@ -96,10 +98,12 @@ export function describeTool(tool: Pick<ToolItem, 'title' | 'toolKind'>, repoPat
     return { verb: placeholder, subject: null, subjectKind: 'text', source: null, category };
   }
 
-  const mcp = title.match(/^mcp__(.+?)__(.+)$/);
+  // Claude names MCP tools `mcp__server__tool`; Codex uses `mcp.server.tool`.
+  const mcp = title.match(/^mcp__(.+?)__(.+)$/) ?? title.match(/^mcp\.([^.\s]+)\.(\S+)$/);
   if (mcp) {
     const [, server, name] = mcp;
-    const known = server === 'diffity' ? DIFFITY_TOOLS[name] : undefined;
+    // `diffity_app` is the run's own server; `diffity` is the terminal registration, and older chats.
+    const known = server === 'diffity_app' || server === 'diffity' ? DIFFITY_TOOLS[name] : undefined;
     if (known) {
       return { verb: known.verb, subject: null, subjectKind: 'text', source: null, category: known.category };
     }

@@ -3,7 +3,7 @@
 #![cfg(feature = "app")]
 
 pub mod agents;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod cli_install;
 mod commands;
 pub mod core;
@@ -19,9 +19,12 @@ use std::sync::Arc;
 use crate::agents::AgentManager;
 use crate::core::store::Store;
 use crate::github::GithubService;
+#[cfg(target_os = "macos")]
 use tauri::menu::{Menu, MenuItem, HELP_SUBMENU_ID};
+use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, EventTarget, Manager, Runtime};
 use tauri_plugin_deep_link::DeepLinkExt;
+use tauri_plugin_window_state::StateFlags;
 
 pub use state::AppState;
 
@@ -63,7 +66,15 @@ fn init_state(app: &tauri::App) -> anyhow::Result<AppState> {
         }
     });
     let worktrees_root = crate::core::task::default_root(dev_build());
-    Ok(AppState { store, agents, github, worktrees_root })
+    let review_copies_root = crate::core::review_copy::root(&data_dir);
+    let prune_root = review_copies_root.clone();
+    std::thread::spawn(move || {
+        let removed = crate::core::review_copy::prune_unused(&prune_root, std::time::Duration::from_secs(24 * 60 * 60));
+        if removed > 0 {
+            tracing::info!("removed {removed} unused review copies");
+        }
+    });
+    Ok(AppState { store, agents, github, worktrees_root, review_copies_root })
 }
 
 /// Asks before quitting while agents are working, since quitting stops them. Returns true when it asked:
@@ -94,10 +105,12 @@ const QUIT_MENU_ID: &str = "quit";
 const REPORT_ISSUE_MENU_ID: &str = "report-issue";
 const WHATS_NEW_MENU_ID: &str = "whats-new";
 const CHECK_UPDATES_MENU_ID: &str = "check-for-updates";
+#[cfg(target_os = "macos")]
 const INSTALL_CLI_MENU_ID: &str = "install-cli";
 
 /// Tauri's default menu plus Diffity → Check for Updates… and Install 'diffity' Command, and Help → What's New
 /// and Report an Issue….
+#[cfg(target_os = "macos")]
 fn app_menu<R: Runtime>(handle: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let menu = Menu::default(handle)?;
     if let Some(app_submenu) = menu.items()?.first().and_then(|item| item.as_submenu().cloned()) {
@@ -135,6 +148,14 @@ fn app_menu<R: Runtime>(handle: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     Ok(menu)
 }
 
+/// Ctrl+Q on Linux, where there is no app menu to carry ⌘Q: asks first while agents are working, like the menu item.
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    if !confirm_stop_agents(&app) {
+        app.exit(0);
+    }
+}
+
 /// Sends a menu command to the focused window, or the main one when none has focus.
 fn emit_to_focused<R: Runtime>(app: &AppHandle<R>, event: &str) {
     let windows = app.webview_windows();
@@ -159,7 +180,7 @@ pub fn run() {
         .try_init();
     env_fix::load_login_shell_env();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
@@ -168,13 +189,21 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::all() & !StateFlags::VISIBLE)
+                .build(),
+        )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_system_fonts::init())
         .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_notification::init())
-        .menu(app_menu)
+        .plugin(tauri_plugin_notification::init());
+    // Linux draws an app menu as a menu bar inside every window; the app's own title bar and palette carry
+    // those commands there instead.
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(app_menu);
+    builder
         .on_menu_event(|app, event| {
             if event.id() == QUIT_MENU_ID {
                 if !confirm_stop_agents(app) {
@@ -212,6 +241,12 @@ pub fn run() {
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 open_link::handle_urls(app.handle(), urls);
             }
+            // The window draws its own title bar and window buttons, as on macOS (tauri.linux.conf.json turns the
+            // decorations off too; the dev build's window config doesn't).
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_decorations(false);
+            }
             #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
                 traffic_lights::install(&window.as_ref().window());
@@ -235,13 +270,19 @@ pub fn run() {
             let _ = (window, event);
         })
         // Covers `repo-*` windows opened from the frontend via `new WebviewWindow`.
-        .on_page_load(|webview, _payload| {
+        .on_page_load(|webview, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                let window = webview.window();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    let _ = window.show();
+                });
+            }
             #[cfg(target_os = "macos")]
             traffic_lights::install(&webview.window());
-            #[cfg(not(target_os = "macos"))]
-            let _ = webview;
         })
         .invoke_handler(tauri::generate_handler![
+            quit_app,
             commands::terminal::terminal_status,
             commands::terminal::terminal_set_allowed,
             commands::terminal::terminal_connect,
@@ -254,6 +295,7 @@ pub fn run() {
             commands::repo::resolve_repo_root,
             commands::repo::clone_repo,
             commands::repo::recent_repos,
+            commands::repo::project_icon,
             commands::repo::project_data,
             commands::repo::clear_project_data,
             commands::repo::reset_all_data,
@@ -263,6 +305,7 @@ pub fn run() {
             commands::repo::list_commits,
             commands::repo::list_branch_commits,
             commands::repo::list_branches,
+            commands::repo::parent_branch,
             commands::repo::list_worktrees,
             commands::tasks::list_tasks,
             commands::tasks::main_checkout,
@@ -285,18 +328,32 @@ pub fn run() {
             commands::tasks::task_storage,
             commands::tasks::refresh_task_prs,
             commands::tasks::adopt_worktree,
+            commands::tasks::open_pr_worktree,
+            commands::tasks::pr_worktree_status,
+            commands::tasks::push_pr_worktree,
+            commands::tasks::pull_pr_worktree,
+            commands::tasks::abort_pr_pull,
+            commands::tasks::pr_worktree_patch,
             commands::repo::git_status,
             commands::repo::repo_overview,
             commands::repo::open_in_editor,
+            commands::repo::open_in_terminal,
             commands::repo::get_setting,
             commands::repo::set_setting,
             commands::diff::resolve_ref,
+            commands::diff::ref_in_checkout,
+            commands::diff::diff_is_empty,
             commands::diff::get_diff,
             commands::diff::get_file_patch,
             commands::diff::get_file_versions,
+            commands::diff::get_binary_versions,
             commands::diff::diff_fingerprint,
             commands::diff::revert_file,
             commands::diff::revert_hunk,
+            commands::diff::stage_hunk,
+            commands::diff::unstage_hunk,
+            commands::diff::stage_file,
+            commands::diff::unstage_file,
             commands::diff::apply_suggestion,
             commands::diff::get_diff_ignore_rules,
             commands::diff::set_diff_ignore_rules,
@@ -331,6 +388,7 @@ pub fn run() {
             commands::dev::dev_launch_target,
             open_link::take_open_requests,
             commands::feedback::report_issue,
+            commands::feedback::send_feedback,
             commands::agents::list_agents,
             commands::agents::agent_models,
             commands::agents::start_chat,
@@ -350,10 +408,19 @@ pub fn run() {
             commands::github::git_pull,
             commands::github::git_push,
             commands::github::git_commit_all,
+            commands::github::git_commit_paths,
+            commands::github::github_diffity_starred,
+            commands::github::github_star_diffity,
             commands::github::github_post_comment,
             commands::github::find_pr,
             commands::github::list_prs,
             commands::github::github_pr_inbox,
+            commands::github::view_pr,
+            commands::github::get_pr,
+            commands::github::list_viewed_prs,
+            commands::github::close_viewed_pr,
+            commands::github::adopt_viewed_pr,
+            commands::github::refresh_viewed_prs,
             commands::github::checkout_pr,
             commands::github::update_pr_branch,
             commands::github::git_stash_push,

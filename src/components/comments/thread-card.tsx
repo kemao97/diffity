@@ -3,7 +3,7 @@ import { isThreadResolved } from './types';
 import { CommentBubble } from './comment-bubble';
 import { CommentForm } from './comment-form';
 import { cn } from '../../lib/cn';
-import { enqueueClaude, useThreadActivity, useThreadRunAgent } from '../../features/claude/claude-runner';
+import { enqueueClaude, useThreadActivity, useThreadRunLabel } from '../../features/claude/claude-runner';
 import { agentByName, agentMeta } from '../../features/claude/agents';
 import { pickForAgent, useRunPick } from '../../features/claude/model-setting';
 import { AskClaudeThreadButton } from '../../features/claude/ask-claude-thread';
@@ -11,7 +11,7 @@ import { useReviewState } from '../../features/review/review-state';
 import { EllipsisVerticalIcon, GitHubIcon, GitPullRequestIcon, SparkleIcon } from '../ui/icon';
 import { Popover, useMenu } from '../ui/popover';
 import * as api from '../../lib/api';
-import { useGitHubPr } from '../../hooks/use-repo-state';
+import { useDiffPr } from '../../hooks/use-repo-state';
 import { hasDraft } from './comment-form';
 import { useViewState } from '../../lib/view-state';
 import { Spinner } from '../icons/spinner';
@@ -24,6 +24,7 @@ import { useUncommittedPaths } from '../layout/diff-context-bar';
 import { uncommittedTwin } from '../layout/ref-menu';
 import { useReviewThreads } from '../../hooks/use-review-threads';
 import { AddressedBadge } from './addressed-badge';
+import { SeverityChip } from '../ui/thread-badge';
 
 interface ThreadCardProps {
   thread: CommentThreadType;
@@ -33,6 +34,8 @@ interface ThreadCardProps {
   onReply?: (body: string, options: SubmitOptions) => void;
   onResolve?: () => void;
   onUnresolve?: () => void;
+  /** Where the thread is ("General", "Lines 26–27"); the header reads location · tag · origin · status. */
+  location?: string | null;
   headerLeft?: React.ReactNode;
   headerRight?: React.ReactNode;
   /** Extra ⋯ entries shown first (e.g. Collapse). */
@@ -154,6 +157,7 @@ export function ThreadCard(props: ThreadCardProps) {
     onReply,
     onResolve,
     onUnresolve,
+    location,
     headerLeft,
     headerRight,
     menuItems = [],
@@ -175,12 +179,11 @@ export function ThreadCard(props: ThreadCardProps) {
   const fixPick = useRunPick('fix', api.getRepoPath());
   const askPick = pickForAgent(fixPick, (lastByClaude ? agentByName(last.author.name)?.id : null) ?? fixPick.agent);
   const askAgent = agentMeta(askPick.agent);
-  const runAgentId = useThreadRunAgent(thread.id);
-  const runAgentName = runAgentId ? agentMeta(runAgentId).short : null;
+  const runLabel = useThreadRunLabel(thread.id);
   const showAskClaude = canAskClaude && !lastByClaude;
   const addressedBy = !resolved && thread.addressedBy ? agentByName(thread.addressedBy)?.short ?? thread.addressedBy : null;
 
-  const { details } = useGitHubPr();
+  const { details } = useDiffPr();
   const { data: sessionThreads } = useReviewThreads(review.sessionId);
   const promotedDraft = claudeThread ? sessionThreads?.find((item) => item.promotedFrom === thread.id) : undefined;
   const [composingPromote, setComposingPromote] = useState(false);
@@ -201,8 +204,10 @@ export function ThreadCard(props: ThreadCardProps) {
     <div className={cn('rounded-lg overflow-hidden border border-border', className)} data-thread-id={thread.id}>
       <div className="flex items-center gap-2 h-9 px-3 bg-bg-secondary border-b border-border-muted whitespace-nowrap">
         <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
-          {headerLeft}
+          {location && <span className="text-[11px] text-text-muted font-mono truncate" title={location}>{location}</span>}
+          {thread.severity && <SeverityChip severity={thread.severity} />}
           <OriginBadge thread={thread} prMode={review.prMode} prUrl={details?.pr?.url ?? null} />
+          {headerLeft}
           {addressedBy && <AddressedBadge agent={addressedBy} />}
         </div>
         <div className="flex items-center gap-1 shrink-0">
@@ -243,7 +248,7 @@ export function ThreadCard(props: ThreadCardProps) {
               ...menuItems,
               ...(compact && onResolve && onUnresolve && !resolved ? [{ label: 'Resolve', onSelect: onResolve }] : []),
               ...(compact && onUnresolve && resolved ? [{ label: 'Reopen', onSelect: onUnresolve }] : []),
-              ...(canAskClaude && (compact || !showAskClaude || canPromote) ? [{ label: `Ask ${askAgent.short}`, onSelect: askClaude }] : []),
+              ...(canAskClaude && (compact || !showAskClaude || canPromote) ? [{ label: `Send to ${askAgent.short}`, onSelect: askClaude }] : []),
               ...(compact && canPromote && !review.promoteBlocked ? [{ label: 'Add to my review', onSelect: startPromote }] : []),
               { label: 'Delete thread', onSelect: onDeleteThread, danger: true },
             ]}
@@ -271,7 +276,7 @@ export function ThreadCard(props: ThreadCardProps) {
               <SparkleIcon className="w-3 h-3 text-claude" />
             )}
           </span>
-          {activity === 'working' ? `${runAgentName ?? 'Agent'} is working…` : runAgentName ? `Queued for ${runAgentName}` : 'Queued'}
+          {runLabel}
         </div>
       )}
       {composingPromote && canPromote && review.sessionId && review.promotePr !== null && (
@@ -292,7 +297,7 @@ export function ThreadCard(props: ThreadCardProps) {
                 setShowReply(false);
               }}
               onCancel={() => setShowReply(false)}
-              placeholder={lastAgentName && review.enabled ? `Reply to ${lastAgentName}…` : 'Reply…'}
+              placeholder="Reply…"
               submitLabel="Reply"
               reviewable={!claudeThread}
               isReply
@@ -309,7 +314,7 @@ export function ThreadCard(props: ThreadCardProps) {
               onClick={() => setShowReply(true)}
               className="flex items-center w-full h-8 px-2.5 rounded-md border border-control-border bg-raised text-left text-[13px] text-text-muted hover:border-focus hover:text-text-secondary transition-colors cursor-text"
             >
-              {lastAgentName && review.enabled ? `Reply to ${lastAgentName}…` : 'Reply…'}
+              Reply…
             </button>
           </div>
         )

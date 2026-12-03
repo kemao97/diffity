@@ -68,6 +68,16 @@ export interface FileVersions {
   newContents: string | null;
 }
 
+export interface BinarySide {
+  size: number;
+  base64: string | null;
+}
+
+export interface BinaryVersions {
+  old: BinarySide | null;
+  new: BinarySide | null;
+}
+
 export interface Commit {
   sha: string;
   shortSha: string;
@@ -128,6 +138,7 @@ export interface Task {
   archivedAt: string | null;
   /** The folder was deleted outside Diffity; restoring recreates it from the branch. */
   missing: boolean;
+  kind: 'task' | 'pr';
 }
 
 export interface NewTask {
@@ -152,6 +163,28 @@ export interface TaskBaseStatus {
   behind: number;
   dirty: boolean;
   merging: boolean;
+}
+
+export interface PrWorktreeStatus {
+  unpushed: number;
+  dirty: boolean;
+  behind: number;
+  canPush: boolean;
+  reason: string | null;
+  headLabel: string;
+  localBranch: string;
+  pushTarget: string;
+  merging: boolean;
+  conflicts: string[];
+  ended: 'merged' | 'closed' | null;
+  offline: boolean;
+  fork: boolean;
+}
+
+export interface OpenedPrWorktree {
+  task: Task;
+  created: boolean;
+  reviewMoved: boolean;
 }
 
 export interface TaskStorage {
@@ -210,6 +243,8 @@ export interface SearchResult {
   total: number;
   truncated: boolean;
   cancelled: boolean;
+  /** Files skipped for being over 1 MB. */
+  tooLarge?: number;
 }
 
 export interface FileContent {
@@ -423,6 +458,19 @@ export interface ModelCatalog {
   fetchedAt: string;
 }
 
+/** Another project an agent may read during a run. */
+export interface LinkedProject {
+  path: string;
+  name: string;
+  reason: 'group' | 'mentioned';
+}
+
+/** A review, fix or guide that ran in the chat's view since your last message, with the reply it ended on. */
+export interface EarlierRun {
+  title: string;
+  summary: string;
+}
+
 export interface ContextChip {
   filePath: string;
   side?: Side;
@@ -439,10 +487,16 @@ export type AgentAction =
   | { kind: 'summarize'; ref: string }
   /** Write a reading guide for a diff. */
   | { kind: 'guide'; ref: string; title?: string; description?: string }
-  /** Address one thread (e.g. after an `@claude` mention). Requires a chat in `resolve` mode. */
+  /** Address one thread (e.g. after an `@claude` mention). In a read-only view the agent replies instead of editing. */
   | { kind: 'thread'; threadId: string }
-  /** Address every thread of a submitted review + its summary. Requires a chat in `resolve` mode. */
+  /** Address every thread of a submitted review + its summary. In a read-only view the agent replies instead of editing. */
   | { kind: 'reviewFeedback'; reviewId: string };
+
+/** A conversation is a chat typed in the agent panel, turn after turn; a run is one review, fix or guide. */
+export type ChatKind = 'run' | 'conversation';
+
+/** How a message reached a conversation the agent was still working on: to steer it, or as an edit of that message. */
+export type SentAs = 'steer' | 'edit';
 
 export interface StartChat {
   repoPath: string;
@@ -450,6 +504,7 @@ export interface StartChat {
   mode: AgentMode;
   sessionId: string;
   title?: string;
+  kind?: ChatKind;
 }
 
 export interface Chat {
@@ -460,6 +515,9 @@ export interface Chat {
   title: string;
   createdAt: string;
   updatedAt: string;
+  /** The view the chat belongs to. */
+  ref?: string | null;
+  kind: ChatKind;
 }
 
 export interface PlanEntry {
@@ -483,17 +541,21 @@ export type AgentEvent =
   | { type: 'text'; messageId: string; delta: string }
   | { type: 'thought'; delta: string }
   | { type: 'toolCall'; id: string; title: string; kind: string; status: string; locations: string[] }
-  | { type: 'toolCallUpdate'; id: string; status: string; title?: string }
+  | { type: 'toolCallUpdate'; id: string; status: string; title?: string; kind?: string; locations?: string[] }
   | { type: 'plan'; entries: PlanEntry[] }
   | { type: 'permissionRequest'; requestId: string; title: string; options: PermissionOption[]; diff?: PermissionDiff }
   | { type: 'done'; stopReason: string }
-  | { type: 'error'; code?: string; message: string };
+  | { type: 'error'; code?: string; message: string }
+  /** Another turn holds the project's working tree (from another window); this one starts after it. */
+  | { type: 'waiting' }
+  | { type: 'preparing' };
 
 export interface UserMessageContent {
   text: string;
   context: ContextChip[];
   /** Model and effort the turn ran with; absent on chats saved before it was recorded. */
   model?: RunModel;
+  sentAs?: SentAs;
 }
 
 export interface ChatMessage {
@@ -522,6 +584,20 @@ export interface DeviceCode {
 export interface GitOpResult {
   ok: boolean;
   output: string;
+}
+
+export interface ViewedPr {
+  number: number;
+  title: string;
+  author: string;
+  url: string;
+  baseRef: string;
+  baseRemote: string | null;
+  additions: number;
+  deletions: number;
+  openedAt: string;
+  state: string;
+  endedAt: string | null;
 }
 
 export interface PullRequest {
@@ -680,7 +756,7 @@ export interface OpenRequest {
   newWindow: boolean;
 }
 
-export type TerminalAgent = 'claude' | 'codex';
+export type TerminalAgent = 'claude' | 'codex' | 'pi';
 
 export interface TerminalStatus {
   allowed: boolean;

@@ -6,7 +6,7 @@ import { modKey } from '../../lib/platform';
 import { getRepoPathOrNull } from '../../lib/api';
 import { mentionedAgent, mentionsAgent } from '../../lib/mentions';
 import { agentMeta } from '../../features/claude/agents';
-import { useGitHubPr } from '../../hooks/use-repo-state';
+import { useDiffPr } from '../../hooks/use-repo-state';
 import { buttonGhost, buttonIconSmall, buttonOutline, buttonPrimary } from '../ui/button-styles';
 import { insertSuggestion } from '../../features/suggestions/suggestion';
 import { cn } from '../../lib/cn';
@@ -102,12 +102,14 @@ export function CommentForm(props: CommentFormProps) {
     setBodyState(value);
     writeDraft(storageKey, value);
   };
-  const { details } = useGitHubPr();
+  const { details } = useDiffPr();
   const prNumber = details?.prNumber ?? null;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const review = reviewState;
   const reviewMode = reviewable && review.enabled && review.prMode;
   const hasPendingReview = review.pendingReview !== null;
+  const askedAgent = mentioned ? agentMeta(mentioned).short : replyAgent && sendToClaude ? replyAgent : null;
+  const sendsToAgentNow = reviewMode && !threadPending && askedAgent !== null;
 
   useEffect(() => {
     if (autoFocus && textareaRef.current) {
@@ -163,7 +165,7 @@ export function CommentForm(props: CommentFormProps) {
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      submit(reviewMode);
+      submit(reviewMode && !sendsToAgentNow);
       return;
     }
     if (e.key === 'Escape') {
@@ -207,6 +209,18 @@ export function CommentForm(props: CommentFormProps) {
         </button>
       );
     }
+    if (sendsToAgentNow) {
+      return (
+        <button
+          onClick={() => submit(false)}
+          disabled={!body.trim()}
+          className={primaryClass}
+          title={`Kept out of your review: ${askedAgent} replies right away`}
+        >
+          Send to {askedAgent}
+        </button>
+      );
+    }
     return (
       <>
         {!isReply && prNumber && (
@@ -247,7 +261,9 @@ export function CommentForm(props: CommentFormProps) {
           </button>
         </>
       )
-      : destinationHint({ reviewMode, prNumber, mentioned: mentioned ? agentMeta(mentioned).short : null });
+      : threadPending && mentioned
+        ? `${agentMeta(mentioned).short} replies when you submit`
+        : destinationHint({ reviewMode, prNumber, mentioned: mentioned ? agentMeta(mentioned).short : null });
 
   return (
     <div className="rounded-lg border border-border bg-bg transition-colors focus-within:border-focus">

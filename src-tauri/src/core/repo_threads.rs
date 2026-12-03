@@ -221,9 +221,16 @@ pub fn ref_label(repo: &Path, r: &str) -> String {
             None => format!("Commit {short}"),
         };
     }
+    if let Some(number) = crate::core::review_copy::viewed_pr_number(r) {
+        return format!("Pull request #{number}");
+    }
     if let Some((base, head)) = r.split_once("...").or_else(|| r.split_once("..")) {
-        let head = if head.is_empty() { "HEAD" } else { head };
-        return format!("{} → {}", short_ref(base), short_ref(head));
+        let head = if head.is_empty() || head == "HEAD" {
+            git::current_branch(repo).ok().flatten().unwrap_or_else(|| "HEAD".to_string())
+        } else {
+            short_ref(head).to_string()
+        };
+        return format!("{} → {}", short_ref(base), head);
     }
     format!("Changes since {}", short_ref(r))
 }
@@ -265,17 +272,18 @@ struct HeadCommit {
 }
 
 /// Threads anchor against every changed file, including ones `.diffityignore` hides from the diff view.
-fn all_files() -> diff::DiffOptions {
+fn all_files(context_lines: u32) -> diff::DiffOptions {
     diff::DiffOptions {
         show_ignored: true,
+        context_lines,
         ..diff::DiffOptions::new(false)
     }
 }
 
-fn head_commit(repo: &Path) -> Option<HeadCommit> {
+fn head_commit(repo: &Path, context_lines: u32) -> Option<HeadCommit> {
     let sha = git::head_sha(repo).ok()??;
     let r = commit_ref(&sha);
-    let result = diff::get_diff_with(repo, &r, &all_files()).ok()?;
+    let result = diff::get_diff_with(repo, &r, &all_files(context_lines)).ok()?;
     Some(HeadCommit {
         pointer: CommitPointer {
             subject: commit_subject(repo, &sha).unwrap_or_default(),
@@ -294,7 +302,7 @@ enum View {
 }
 
 /// Every thread of a repo across its views, most recently updated first.
-pub fn list_repo_threads(store: &Store, repo_path: &str) -> Result<Vec<RepoThread>> {
+pub fn list_repo_threads(store: &Store, repo_path: &str, context_lines: u32) -> Result<Vec<RepoThread>> {
     let repo = Path::new(repo_path);
     let rows = store.list_repo_threads(repo_path)?;
     let mut views: HashMap<String, (String, View)> = HashMap::new();
@@ -313,7 +321,7 @@ pub fn list_repo_threads(store: &Store, repo_path: &str) -> Result<Vec<RepoThrea
             out.push(item);
             continue;
         }
-        let (label, view) = views.entry(session.r#ref.clone()).or_insert_with(|| load_view(repo, &session));
+        let (label, view) = views.entry(session.r#ref.clone()).or_insert_with(|| load_view(repo, &session, context_lines));
         let anchor = match view {
             View::Tree => tree_anchor(repo, &thread),
             View::Diff(index) => index.anchor(&thread),
@@ -321,7 +329,7 @@ pub fn list_repo_threads(store: &Store, repo_path: &str) -> Result<Vec<RepoThrea
         };
         let mut moved_to = None;
         if anchor != ThreadAnchor::Current && WORKING_TREE_REFS.contains(&session.r#ref.as_str()) {
-            let commit = head.get_or_insert_with(|| head_commit(repo));
+            let commit = head.get_or_insert_with(|| head_commit(repo, context_lines));
             moved_to = commit
                 .as_ref()
                 .filter(|c| c.index.contains(&thread))
@@ -334,12 +342,12 @@ pub fn list_repo_threads(store: &Store, repo_path: &str) -> Result<Vec<RepoThrea
     Ok(out)
 }
 
-fn load_view(repo: &Path, session: &ReviewSession) -> (String, View) {
+fn load_view(repo: &Path, session: &ReviewSession, context_lines: u32) -> (String, View) {
     let label = ref_label(repo, &session.r#ref);
     if session.r#ref == TREE_REF {
         return (label, View::Tree);
     }
-    match diff::get_diff_with(repo, &session.r#ref, &all_files()) {
+    match diff::get_diff_with(repo, &session.r#ref, &all_files(context_lines)) {
         Ok(result) => (label, View::Diff(ViewIndex::from_diff(&result))),
         Err(_) => (label, View::Unknown),
     }
@@ -422,13 +430,26 @@ deleted file mode 100644
         assert_eq!(ref_label(repo, "work"), "Uncommitted changes");
         assert_eq!(ref_label(repo, TREE_REF), "Files");
         assert_eq!(ref_label(repo, "main...feature"), "main → feature");
+        assert_eq!(ref_label(repo, "origin/main...refs/diffity/pr/12"), "Pull request #12");
         assert_eq!(
             ref_label(repo, "7081c9ac6589dd4011977f33f19ecd3164871cdf..HEAD"),
             "7081c9a → HEAD"
         );
+        assert_eq!(ref_label(repo, "main.."), "main → HEAD");
         assert_eq!(ref_label(repo, "85f5bf39c3edbd65e98bbfb3372e4aa1"), "Changes since 85f5bf3");
         assert_eq!(ref_label(repo, "v1.0"), "Changes since v1.0");
         assert_eq!(ref_label(repo, "abcdef1234~1..abcdef1234"), "Commit abcdef1");
+    }
+
+    #[test]
+    fn labels_head_as_the_current_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git::run(repo, &["init", "-q", "-b", "my-feature"]).unwrap();
+        assert_eq!(ref_label(repo, "origin/main...HEAD"), "main → my-feature");
+        assert_eq!(ref_label(repo, "main..HEAD"), "main → my-feature");
+        assert_eq!(ref_label(repo, "main.."), "main → my-feature");
+        assert_eq!(ref_label(repo, "origin/main...refs/diffity/pr/12"), "Pull request #12");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { cn } from '../../lib/cn';
 import { useTheme, type ThemePreference } from '../../hooks/use-theme';
@@ -19,6 +19,10 @@ import {
 } from '../../lib/typography';
 import { PreferencesGroup, PreferencesPane, PreferencesRow, SegmentedControl, Stepper } from './preferences';
 import { DiffIgnoreRow } from './diff-ignore-row';
+import { isMac } from '../../lib/platform';
+import { setDiffViewMode, useDiffLayout } from '../../lib/diff-layout';
+import { CONTEXT_LINE_STEPS, DEFAULT_CONTEXT_LINES, setContextLines, useDiffContext } from '../../lib/diff-context';
+import type { ViewMode } from '../../lib/diff-utils';
 
 const PALETTES = {
   light: { bg: '#ffffff', panel: '#f6f8fa', line: '#d0d7de', text: '#8b949e', add: '#abf2bc', del: '#ffc1bf', accent: '#0969da' },
@@ -42,7 +46,7 @@ const PALETTE_OPTIONS: { value: DiffPalette; label: string; hint: string }[] = [
 ];
 
 const THEMES: { value: ThemePreference; label: string; hint: string }[] = [
-  { value: 'system', label: 'System', hint: 'Follows macOS' },
+  { value: 'system', label: 'System', hint: isMac ? 'Follows macOS' : 'Follows your desktop' },
   { value: 'light', label: 'Light', hint: 'Always light' },
   { value: 'dark', label: 'Dark', hint: 'Always dark' },
 ];
@@ -176,20 +180,8 @@ function DiffColoursPicker() {
   );
 }
 
-type ViewMode = 'split' | 'unified';
-
-const VIEW_MODE_KEY = 'diffity-view-mode';
-
-function readViewMode(): ViewMode {
-  try {
-    return localStorage.getItem(VIEW_MODE_KEY) === 'unified' ? 'unified' : 'split';
-  } catch {
-    return 'split';
-  }
-}
-
 function DiffLayoutRow() {
-  const [mode, setMode] = useState<ViewMode>(readViewMode);
+  const mode = useDiffLayout((state) => state.diff);
 
   return (
     <PreferencesRow label="Diff layout" hint="How diffs open. Switch any time with Unified | Split above the diff (U, S).">
@@ -200,14 +192,24 @@ function DiffLayoutRow() {
           { value: 'split', label: 'Split' },
           { value: 'unified', label: 'Unified' },
         ]}
-        onChange={(next) => {
-          setMode(next);
-          try {
-            localStorage.setItem(VIEW_MODE_KEY, next);
-          } catch {
-            return;
-          }
-        }}
+        onChange={setDiffViewMode}
+      />
+    </PreferencesRow>
+  );
+}
+
+function ContextLinesRow() {
+  const lines = useDiffContext((state) => state.lines);
+
+  return (
+    <PreferencesRow label="Context lines" hint="Unchanged lines shown around each change.">
+      <Stepper
+        ariaLabel="Context lines"
+        value={lines}
+        steps={CONTEXT_LINE_STEPS}
+        defaultValue={DEFAULT_CONTEXT_LINES}
+        format={(value) => String(value)}
+        onChange={setContextLines}
       />
     </PreferencesRow>
   );
@@ -326,7 +328,7 @@ export function GeneralPane() {
   return (
     <PreferencesPane>
       <PreferencesGroup label="Appearance">
-        <PreferencesRow stacked label="Theme" hint="System switches with your macOS appearance.">
+        <PreferencesRow stacked label="Theme" hint={`System switches with your ${isMac ? 'macOS' : 'desktop'} appearance.`}>
           <ThemePicker />
         </PreferencesRow>
         <PreferencesRow stacked label="Diff colours" hint="Colours for added and removed lines, stats and status letters.">
@@ -336,6 +338,7 @@ export function GeneralPane() {
       <TypographyGroup />
       <PreferencesGroup label="Diffs">
         <DiffLayoutRow />
+        <ContextLinesRow />
         <WrapLinesRow />
         <DiffIgnoreRow />
       </PreferencesGroup>

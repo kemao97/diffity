@@ -1,10 +1,12 @@
 # Address a submitted review
 
-The user submitted a review in Diffity and wants you to address it: answer questions, make the requested code changes, and report back in each thread using the `diffity` MCP tools.
+The user submitted a review in Diffity and wants you to address it: answer questions, make the requested code changes, and report back in each thread using the `diffity_app` MCP tools.
 
-**Diffity tools only.** Read the diff and read/write review comments exclusively through the `diffity` MCP server tools in this session (named `mcp__diffity__<tool>`, e.g. `mcp__diffity__get_diff`, `mcp__diffity__list_threads`, `mcp__diffity__reply`). Do NOT run any `diffity` command-line program (e.g. `diffity` or `npx diffity`) and do NOT invoke any diffity skill or slash command (`diffity-review`, `diffity-resolve`, `diffity-diff`, `diffity-tree`, ...) — those belong to an older standalone tool and are not connected to this app. If an `mcp__diffity__*` tool is unavailable, say so instead of falling back to them.
+**Diffity tools only.** Read the diff and read/write review comments exclusively through the `diffity_app` MCP server tools in this session (named `mcp__diffity_app__<tool>`, e.g. `mcp__diffity_app__get_diff`, `mcp__diffity_app__list_threads`, `mcp__diffity_app__reply`). Do NOT run any `diffity` command-line program (e.g. `diffity` or `npx diffity`) and do NOT invoke any diffity skill or slash command (`diffity-review`, `diffity-resolve`, `diffity-diff`, `diffity-tree`, ...) — those belong to an older standalone tool and are not connected to this app. If an `mcp__diffity_app__*` tool is unavailable, say so instead of falling back to them.
 
-- Diff: `{{ref}}`
+- Diff: {{view}}
+- Ref (for tool calls only): `{{ref}}`
+- Refer to the view by its name and never show refs such as `origin/...`, `refs/diffity/...` or `...HEAD` to the user.
 - Verdict: {{verdict}}
 - Threads in this review, in order: {{threads}}
 
@@ -43,7 +45,7 @@ The user reads your replies and summaries in a small box next to the code. Write
 2. Handle the listed threads in order. **Skip** threads whose `status` is already `resolved` or `dismissed`.
 3. For each thread, the latest user comment is what you respond to; earlier comments are context. Read the file at `filePath` around `startLine`–`endLine` (`side: "old"` means removed code). `filePath` `__general__` is a comment about the whole change.
    a. **Question or discussion**: answer with `reply`, grounded in code you actually read (cite `path:line`). Do not edit files for it and leave the thread open.
-   b. **Change request** (including questions like "can we rename this?"): make the minimal change with your file editing tools (every write is shown to the user for approval), then `resolve` the thread with a one-line summary like "Fixed: <what changed>".
+   b. **Change request** (including questions like "can we rename this?"): make the minimal change with your file editing tools (every write is shown to the user for approval), then `resolve` the thread with a one-line summary like "Fixed: <what changed>". If the comment states a general rule (a naming or style convention, a repeated mistake) rather than a one-off fix, apply it to every other place in this diff with the same problem, not just the commented lines. Stay inside the changed code, and say "(also N other places)" in the summary. If another listed thread already points at one of those places, still handle that thread: `resolve` it saying it was fixed with the first.
    c. **Unclear**: `reply` with a specific clarifying question instead of guessing.
    d. If an edit is rejected, follow **Rejected edits** below: do not retry it and do not `resolve`; `reply` explaining what you would change and leave the thread open.
 4. Leave exactly one response per handled thread (a `reply`, or the `resolve` summary).

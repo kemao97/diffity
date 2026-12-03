@@ -15,6 +15,8 @@ import { CloneIcon, FolderOpenIcon, FolderSimpleIcon, GitBranchIcon, GitHubIcon,
 import { filterInbox, INBOX_GROUPS, inboxCounts, type InboxGroup } from '../pr-inbox/inbox';
 import { useLocalClones, usePrInbox } from '../pr-inbox/use-pr-inbox';
 import { InboxList, OpenTabs } from '../pr-inbox/inbox-list';
+import { chord } from '../../lib/shortcuts';
+import { KeyLabel } from '../../components/ui/key-label';
 
 type Mode = 'projects' | 'prs';
 
@@ -64,6 +66,22 @@ function tildify(path: string, home: string): string {
     return `~/${path.slice(home.length + 1)}`;
   }
   return path;
+}
+
+/** The longest start every name shares, ignoring case (as the folder list matches), in the first name's case. */
+export function sharedPrefix(names: string[]): string {
+  if (names.length === 0) {
+    return '';
+  }
+  let length = names[0].length;
+  for (const name of names.slice(1)) {
+    let index = 0;
+    while (index < length && index < name.length && name[index].toLowerCase() === names[0][index].toLowerCase()) {
+      index += 1;
+    }
+    length = index;
+  }
+  return names[0].slice(0, length);
 }
 
 function repoUrl(input: string): string | null {
@@ -234,8 +252,9 @@ function QuickOpenBody() {
       title: <span className="font-mono text-xs">{entry.name}</span>,
       detail: entry.isGit ? <span className="font-mono text-[11px] text-text-muted">{entry.branch ?? 'repository'}</span> : undefined,
       complete: `${tildify(entry.path, home)}/`,
+      // A repository opens; any other folder is a step on the way to one, so Enter goes inside it.
       run: () => {
-        if (clone) {
+        if (clone || !entry.isGit) {
           setInput(`${tildify(entry.path, home)}/`);
           return;
         }
@@ -281,7 +300,7 @@ function QuickOpenBody() {
       for (const entry of suggestions?.entries ?? []) {
         list.push(folderRow(entry));
       }
-      if (input.endsWith('/') && suggestions?.dir) {
+      if (input.endsWith('/') && suggestions?.inRepo) {
         list.unshift({ key: 'this', icon: <FolderOpenIcon size="sm" className="text-text-secondary" />, title: <>Open <span className="font-mono text-xs">{input}</span></>, run: () => void openPath(input) });
       }
       if (input && !input.endsWith('/') && list.length === 0) {
@@ -433,6 +452,15 @@ function QuickOpenBody() {
                 setActive((value) => Math.max(value - 1, 0));
                 return;
               }
+              if (event.key === 'Tab' && active === 0 && typingPath && suggestions && input.endsWith(suggestions.segment) && suggestions.entries.length > 1) {
+                event.preventDefault();
+                // Like a shell: several folders match, so fill in only what they all share (↓ then Tab picks one).
+                const shared = sharedPrefix(suggestions.entries.map((entry) => entry.name));
+                if (shared.length > suggestions.segment.length) {
+                  setInput(input.slice(0, input.length - suggestions.segment.length) + shared);
+                }
+                return;
+              }
               if (event.key === 'Tab' || (event.key === 'ArrowRight' && event.currentTarget.selectionStart === input.length)) {
                 const target = row?.complete ? row : rows.find((item) => item.complete);
                 if (event.key === 'Tab') {
@@ -498,7 +526,7 @@ function QuickOpenBody() {
           </div>
         ) : (
         <div ref={listRef} className="flex-1 min-h-0 overflow-y-auto p-1.5">
-          {rows.length === 0 && <div className="px-3 py-6 text-center text-[13px] text-text-muted">No folders here</div>}
+          {rows.length === 0 && !(typingPath && suggestions === undefined) && <div className="px-3 py-6 text-center text-[13px] text-text-muted">No folders here</div>}
           {sections.map((section) => (
             <div key={section.label} className="pb-1">
               <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-text-muted truncate">{section.label}</div>
@@ -528,10 +556,10 @@ function QuickOpenBody() {
           <button onClick={() => void browseForFolder(navigate)} className="inline-flex items-center gap-1.5 h-7 px-2 rounded-md text-[12px] text-text-secondary hover:text-text hover:bg-hover cursor-pointer">
             <FolderOpenIcon size="sm" />
             Browse…
-            <kbd className="font-sans text-[11px] text-text-muted">{modKey}⇧O</kbd>
+            <kbd className="font-sans text-[11px] text-text-muted"><KeyLabel keys={chord('O', { shift: true })} /></kbd>
           </button>
           {showInbox && inbox.signedIn
-            ? <span className="ml-auto pr-2">↵ opens · {modKey}↵ new window · Tab next group</span>
+            ? <span className="ml-auto pr-2 inline-flex items-center gap-1"><KeyLabel keys="↵" /> opens · <KeyLabel keys={`${modKey}↵`} /> new window · Tab next group</span>
             : <span className="ml-auto pr-2">Tab completes · → enters · ⌫ goes up · <GitHubIcon size={10} className="inline -mt-px" /> URLs clone</span>}
         </div>
       </div>

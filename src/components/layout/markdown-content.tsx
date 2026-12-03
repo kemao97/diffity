@@ -8,10 +8,12 @@ import { useHighlighter } from '../../hooks/use-highlighter';
 import { useThemeStore } from '../../hooks/use-theme';
 import { MermaidDiagram } from '../mermaid-diagram';
 import { rehypeMentions } from '../../lib/mentions';
+import { knownProjects, rehypeProjectMentions, useProjectDirectory } from '../../features/groups/project-directory';
 import { tokensToHtml } from '../../lib/syntax-token';
 import { SuggestionBlock } from '../../features/suggestions/suggestion-block';
 import { GuideRefLink } from '../../features/guide/guide-ref-link';
 import { refFromHref } from '../../features/guide/guide-refs';
+import { CopyPathButton } from '../ui/copy-path-button';
 
 interface MarkdownContentProps {
   content: string;
@@ -95,14 +97,15 @@ export const MarkdownContent = memo(function MarkdownContent(props: MarkdownCont
 
       return (
         <div className="rounded-md border border-border overflow-hidden">
-          <div className="bg-bg-secondary px-3 py-1 border-b border-border">
+          <div className="flex items-center justify-between bg-bg-secondary pl-3 pr-1 py-0.5 border-b border-border">
             <span className="text-[10px] text-text-muted font-mono">{lang}</span>
+            <CopyPathButton path={codeString} label="code" className="w-5 h-5" />
           </div>
           {highlighted ? (
             <pre
               className="px-3 py-2 overflow-x-auto bg-bg text-xs leading-5 font-mono"
               style={{ color: highlighted.fg }}
-              dangerouslySetInnerHTML={{ __html: highlighted.lines.map((line) => `<div>${tokensToHtml(line.tokens)}</div>`).join('') }}
+              dangerouslySetInnerHTML={{ __html: highlighted.lines.map((line) => `<div>${tokensToHtml(line.tokens) || ' '}</div>`).join('') }}
             />
           ) : (
             <pre className="px-3 py-2 overflow-x-auto bg-bg text-xs leading-5 font-mono">
@@ -148,9 +151,16 @@ export const MarkdownContent = memo(function MarkdownContent(props: MarkdownCont
     },
   }), [highlight, theme]);
 
+  const rail = useProjectDirectory((state) => state.rail);
+  const folders = useProjectDirectory((state) => state.folders);
+  const rehypePlugins = useMemo(
+    () => [rehypeRaw, rehypeSanitize, rehypeMentions, rehypeProjectMentions(knownProjects({ rail, folders }))],
+    [rail, folders],
+  );
+
   return (
     <div className="markdown-body">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw, rehypeSanitize, rehypeMentions]} components={components}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={rehypePlugins} components={components}>
         {content}
       </ReactMarkdown>
     </div>

@@ -72,6 +72,29 @@ pub async fn git_commit_all(app: AppHandle, state: State<'_, AppState>, repo_pat
 }
 
 #[tauri::command]
+pub async fn git_commit_paths(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    repo_path: String,
+    message: String,
+    paths: Vec<String>,
+) -> Result<GitOpResult, AppError> {
+    let result = state.github.git_commit_paths(&repo_path, &message, &paths).await?;
+    let _ = app.emit("repo-changed", json!({ "repoPath": repo_path }));
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn github_diffity_starred(state: State<'_, AppState>) -> Result<Option<bool>, AppError> {
+    state.github.diffity_starred().await
+}
+
+#[tauri::command]
+pub async fn github_star_diffity(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.github.star_diffity().await
+}
+
+#[tauri::command]
 pub async fn github_post_comment(app: AppHandle, state: State<'_, AppState>, comment_id: String) -> Result<Thread, AppError> {
     let thread = state.github.post_comment_to_github(&comment_id).await?;
     emit_threads_changed(&app, &thread.session_id);
@@ -91,6 +114,65 @@ pub async fn list_prs(state: State<'_, AppState>, repo_path: String) -> Result<V
 #[tauri::command]
 pub async fn github_pr_inbox(state: State<'_, AppState>) -> Result<PrInbox, AppError> {
     state.github.pr_inbox().await
+}
+
+#[tauri::command]
+pub async fn view_pr(state: State<'_, AppState>, repo_path: String, url_or_number: String) -> Result<PullRequest, AppError> {
+    state.github.view_pr(&repo_path, url_or_number).await
+}
+
+#[tauri::command]
+pub async fn list_viewed_prs(state: State<'_, AppState>, repo_path: String) -> Result<Vec<crate::github::types::ViewedPr>, AppError> {
+    state.github.viewed_prs(&repo_path).await
+}
+
+#[tauri::command]
+pub async fn refresh_viewed_prs(state: State<'_, AppState>, repo_path: String) -> Result<Vec<crate::github::types::ViewedPr>, AppError> {
+    let prs = state.github.refresh_viewed_states(&repo_path).await?;
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(7);
+    let mut kept = Vec::with_capacity(prs.len());
+    for pr in prs {
+        let ended = pr
+            .ended_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| at < cutoff);
+        if ended {
+            if let Ok(_held) = state.agents.close_review_copy(&repo_path, pr.number).await {
+                if state.github.forget_viewed_pr(&repo_path, pr.number).await.is_ok() {
+                    continue;
+                }
+            }
+        }
+        kept.push(pr);
+    }
+    Ok(kept)
+}
+
+#[tauri::command]
+pub async fn close_viewed_pr(state: State<'_, AppState>, repo_path: String, number: u64) -> Result<(), AppError> {
+    let _held = state.agents.close_review_copy(&repo_path, number).await?;
+    state.github.forget_viewed_pr(&repo_path, number).await
+}
+
+#[tauri::command]
+pub async fn adopt_viewed_pr(app: AppHandle, state: State<'_, AppState>, repo_path: String, number: u64) -> Result<bool, AppError> {
+    let _held = match state.agents.close_review_copy(&repo_path, number).await {
+        Ok(turn) => Some(turn),
+        Err(error) if error.code == "busy" => return Ok(false),
+        Err(error) => {
+            tracing::warn!("could not remove the review copy of PR #{number}: {}", error.message);
+            None
+        }
+    };
+    state.github.adopt_viewed_pr(&repo_path, number).await?;
+    let _ = app.emit("repo-changed", json!({ "repoPath": repo_path }));
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn get_pr(state: State<'_, AppState>, repo_path: String, number: u64) -> Result<PullRequest, AppError> {
+    state.github.get_pr(&repo_path, number).await
 }
 
 #[tauri::command]

@@ -2,13 +2,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+use base64::Engine;
 use sha2::{Digest, Sha256};
 
 use crate::core::diffignore::DiffIgnore;
 use crate::core::error::{AppError, Result};
 use crate::core::git::{self, EMPTY_TREE_SHA};
-use crate::core::tree::{is_binary, resolve_in_repo};
-use crate::core::types::{DiffFileSummary, DiffResult, FileStatus, FileVersions, ResolvedRef, Side};
+use crate::core::tree::{is_binary, resolve_in_repo, MAX_BASE64_BYTES};
+use crate::core::types::{BinarySide, BinaryVersions, DiffFileSummary, DiffResult, FileStatus, FileVersions, ResolvedRef, Side};
 
 pub const WORKING_TREE_REFS: [&str; 4] = ["work", ".", "staged", "unstaged"];
 
@@ -212,6 +213,15 @@ fn build_plan(repo: &Path, r: &str) -> Result<DiffPlan> {
 
 pub fn resolve_ref(repo: &Path, r: &str) -> Result<ResolvedRef> {
     Ok(plan(repo, r)?.resolved)
+}
+
+/// Whether the newer side of `r` is part of what's checked out (HEAD or a commit before it), so its files are on disk
+/// and an agent can change them in the working copy. False for a branch or pull request that isn't checked out.
+pub fn in_checkout(repo: &Path, r: &str) -> Result<bool> {
+    let Some(head) = resolve_ref(repo, r)?.head_sha else {
+        return Ok(false);
+    };
+    Ok(git::run_opt(repo, &["merge-base", "--is-ancestor", &head, "HEAD"])?.is_some())
 }
 
 fn diff_args<'a>(plan: &'a DiffPlan, extra: &[&'a str], ignore_whitespace: bool) -> Vec<&'a str> {
@@ -594,6 +604,17 @@ fn drop_sections(patch: String, drop: &HashSet<String>) -> String {
 /// Cheap change detector: sha256 of `git diff --stat`, the untracked list, HEAD, working-tree file stats and the
 /// ignore rules. Files hidden by `.diffityignore` do not count.
 /// Matches the `fingerprint` of `get_diff_with` for the same ref and `show_ignored`.
+/// Applies `.diffityignore`. Errors when the ref no longer resolves.
+pub fn diff_is_empty(repo: &Path, r: &str) -> Result<bool> {
+    let mut plan = plan(repo, r)?;
+    let mut untracked = untracked_for(repo, &plan)?;
+    apply_ignore(repo, &mut plan, &mut untracked, &DiffIgnore::load(repo)?)?;
+    if !untracked.is_empty() {
+        return Ok(false);
+    }
+    Ok(git::run_bytes(repo, &diff_args(&plan, &["--name-only", "-z"], false))?.is_empty())
+}
+
 pub fn diff_fingerprint(repo: &Path, r: &str, show_ignored: bool) -> Result<String> {
     let mut plan = plan(repo, r)?;
     let mut untracked = untracked_for(repo, &plan)?;
@@ -606,8 +627,16 @@ pub fn diff_fingerprint(repo: &Path, r: &str, show_ignored: bool) -> Result<Stri
     fingerprint_with(repo, &plan, &untracked, rules.rules_hash())
 }
 
+pub const DEFAULT_CONTEXT_LINES: u32 = 3;
+const MAX_CONTEXT_LINES: u32 = 100;
+
+fn unified_arg(context_lines: u32) -> String {
+    format!("-U{}", context_lines.clamp(1, MAX_CONTEXT_LINES))
+}
+
 pub struct DiffOptions {
     pub ignore_whitespace: bool,
+    pub context_lines: u32,
     /// Include files `.diffityignore` hides.
     pub show_ignored: bool,
     /// Per-file patch size above which the patch is withheld (see `LARGE_FILE_PATCH_BYTES`).
@@ -618,6 +647,7 @@ impl DiffOptions {
     pub fn new(ignore_whitespace: bool) -> DiffOptions {
         DiffOptions {
             ignore_whitespace,
+            context_lines: DEFAULT_CONTEXT_LINES,
             show_ignored: false,
             limit: LARGE_FILE_PATCH_BYTES,
         }
@@ -648,6 +678,7 @@ pub fn get_diff_with_limit(repo: &Path, r: &str, ignore_whitespace: bool, limit:
 
 pub fn get_diff_with(repo: &Path, r: &str, opts: &DiffOptions) -> Result<DiffResult> {
     let ignore_whitespace = opts.ignore_whitespace;
+    let unified = unified_arg(opts.context_lines);
     let limit = opts.limit;
     let mut plan = plan(repo, r)?;
     let mut untracked = untracked_for(repo, &plan)?;
@@ -661,7 +692,7 @@ pub fn get_diff_with(repo: &Path, r: &str, opts: &DiffOptions) -> Result<DiffRes
     // instead of being missed.
     let fingerprint = fingerprint_with(repo, &plan, &untracked, rules.rules_hash())?;
     let (tracked_patch, files, untracked_entries) = std::thread::scope(|scope| {
-        let patch = scope.spawn(|| git::run(repo, &diff_args(&plan, &[], ignore_whitespace)));
+        let patch = scope.spawn(|| git::run(repo, &diff_args(&plan, &[&unified], ignore_whitespace)));
         let entries = scope.spawn(|| Ok(untracked.iter().map(|f| untracked_entry(repo, f)).collect::<Vec<_>>()));
         let files = file_summaries(repo, &plan, ignore_whitespace).and_then(|mut files| {
             if let Some(drop) = &hidden.drop_after {
@@ -716,12 +747,20 @@ pub fn get_diff_with(repo: &Path, r: &str, opts: &DiffOptions) -> Result<DiffRes
 }
 
 /// The full patch of one file for a ref (used for files `get_diff` withheld as too large).
-pub fn get_file_patch(repo: &Path, r: &str, path: &str, old_path: Option<&str>, ignore_whitespace: bool) -> Result<String> {
+pub fn get_file_patch(
+    repo: &Path,
+    r: &str,
+    path: &str,
+    old_path: Option<&str>,
+    ignore_whitespace: bool,
+    context_lines: u32,
+) -> Result<String> {
     let plan = plan(repo, r)?;
     if plan.include_untracked && untracked_for(repo, &plan)?.iter().any(|f| f == path) {
         return Ok(untracked_entry(repo, path).1);
     }
-    let mut args = diff_args(&plan, &[], ignore_whitespace);
+    let unified = unified_arg(context_lines);
+    let mut args = diff_args(&plan, &[&unified], ignore_whitespace);
     args.push("--");
     if let Some(old) = old_path.filter(|old| *old != path) {
         args.push(old);
@@ -826,6 +865,24 @@ pub fn get_file_versions(repo: &Path, r: &str, path: &str, old_path: Option<&str
     })
 }
 
+fn to_binary_side(data: Option<Vec<u8>>, with_data: bool) -> Option<BinarySide> {
+    let data = data?;
+    let size = data.len() as u64;
+    let base64 = (with_data && size <= MAX_BASE64_BYTES).then(|| base64::engine::general_purpose::STANDARD.encode(&data));
+    Some(BinarySide { size, base64 })
+}
+
+/// Size of each side of a binary file, with the bytes as base64 when `with_data` is set (image previews).
+pub fn get_binary_versions(repo: &Path, r: &str, path: &str, old_path: Option<&str>, with_data: bool) -> Result<BinaryVersions> {
+    let plan = plan(repo, r)?;
+    let old = read_source(repo, &plan.old, old_path.unwrap_or(path))?;
+    let new = read_source(repo, &plan.new, path)?;
+    Ok(BinaryVersions {
+        old: to_binary_side(old, with_data),
+        new: to_binary_side(new, with_data),
+    })
+}
+
 /// Number of lines of `path` on `side` for this ref, or `None` when the file does not exist on that side.
 pub fn side_line_count(repo: &Path, r: &str, path: &str, old_path: Option<&str>, side: Side) -> Result<Option<u32>> {
     let plan = plan(repo, r)?;
@@ -836,32 +893,65 @@ pub fn side_line_count(repo: &Path, r: &str, path: &str, old_path: Option<&str>,
     Ok(data.map(|d| count_lines(&d)))
 }
 
-/// Discards working-tree changes to `path`: restores it from HEAD, or deletes it when HEAD does not have it.
-pub fn revert_file(repo: &Path, path: &str) -> Result<()> {
-    git::require_repo(repo)?;
-    let full = resolve_in_repo(repo, path).or_else(|e| {
+/// The on-disk path of `path`, which may already be gone; rejects paths that leave the repository.
+fn target_path(repo: &Path, path: &str) -> Result<std::path::PathBuf> {
+    resolve_in_repo(repo, path).or_else(|e| {
         if e.code == "not_found" {
             return Ok(repo.join(path));
         }
         Err(e)
-    })?;
+    })
+}
+
+fn in_index(repo: &Path, path: &str) -> Result<bool> {
+    Ok(git::run_opt(repo, &["ls-files", "--error-unmatch", "--", path])?.is_some())
+}
+
+fn remove_from_disk(full: &Path) -> Result<()> {
+    if full.is_file() || full.is_symlink() {
+        std::fs::remove_file(full)?;
+    }
+    Ok(())
+}
+
+/// Discards working-tree changes to `path`: restores it from HEAD, or deletes it when HEAD does not have it.
+/// Staged changes to the file are discarded too.
+pub fn revert_file(repo: &Path, path: &str) -> Result<()> {
+    git::require_repo(repo)?;
+    let full = target_path(repo, path)?;
     let spec = format!("HEAD:{path}");
     if git::run_opt(repo, &["cat-file", "-e", &spec])?.is_some() {
         git::run(repo, &["checkout", "HEAD", "--", path])?;
         return Ok(());
     }
-    let in_index = git::run_opt(repo, &["ls-files", "--error-unmatch", "--", path])?.is_some();
-    if in_index {
+    if in_index(repo, path)? {
         git::run(repo, &["rm", "--cached", "--quiet", "--", path])?;
     }
-    if full.is_file() || full.is_symlink() {
-        std::fs::remove_file(&full)?;
-    }
-    Ok(())
+    remove_from_disk(&full)
 }
 
-/// Reverse-applies a zero-context-tolerant patch to the working tree.
-pub fn revert_hunk(repo: &Path, patch: &str) -> Result<()> {
+/// Discards only the unstaged changes to `path`: restores it from the index, keeping staged edits, or deletes it
+/// when it is untracked.
+pub fn discard_unstaged_file(repo: &Path, path: &str) -> Result<()> {
+    git::require_repo(repo)?;
+    let full = target_path(repo, path)?;
+    if in_index(repo, path)? {
+        git::run(repo, &["checkout", "--", path])?;
+        return Ok(());
+    }
+    remove_from_disk(&full)
+}
+
+/// "Revert file" for the view `r`: Unstaged restores from the index, the other working-tree views from HEAD.
+pub fn revert_file_for(repo: &Path, path: &str, r: &str) -> Result<()> {
+    match r.trim() {
+        "unstaged" => discard_unstaged_file(repo, path),
+        "staged" => Err(AppError::invalid("staged changes are unstaged, not discarded")),
+        _ => revert_file(repo, path),
+    }
+}
+
+fn apply_patch(repo: &Path, patch: &str, flags: &[&str]) -> Result<()> {
     git::require_repo(repo)?;
     if patch.trim().is_empty() {
         return Err(AppError::invalid("empty patch"));
@@ -870,7 +960,72 @@ pub fn revert_hunk(repo: &Path, patch: &str) -> Result<()> {
     if !input.ends_with('\n') {
         input.push('\n');
     }
-    git::run_with_stdin(repo, &["apply", "--reverse", "--unidiff-zero", "-"], input.as_bytes())?;
+    let mut args = vec!["apply"];
+    args.extend_from_slice(flags);
+    args.extend_from_slice(&["--unidiff-zero", "-"]);
+    git::run_with_stdin(repo, &args, input.as_bytes())?;
+    Ok(())
+}
+
+/// Reverse-applies a zero-context-tolerant patch to the working tree.
+pub fn revert_hunk(repo: &Path, patch: &str) -> Result<()> {
+    apply_patch(repo, patch, &["--reverse"])
+}
+
+/// Applies a patch to the index only (stages that part of the file).
+pub fn stage_hunk(repo: &Path, patch: &str) -> Result<()> {
+    apply_patch(repo, patch, &["--cached"])
+}
+
+/// Reverse-applies a patch to the index only (unstages that part of the file); the working tree is untouched.
+pub fn unstage_hunk(repo: &Path, patch: &str) -> Result<()> {
+    apply_patch(repo, patch, &["--cached", "--reverse"])
+}
+
+/// Paths git still knows about (on disk or in the index), so a rename's gone old side does not fail the command.
+fn known_paths<'a>(repo: &Path, paths: &[&'a str]) -> Result<Vec<&'a str>> {
+    let mut out = Vec::new();
+    for path in paths {
+        let full = target_path(repo, path)?;
+        if full.symlink_metadata().is_ok() || in_index(repo, path)? {
+            out.push(*path);
+        }
+    }
+    Ok(out)
+}
+
+/// Stages every change to `paths` (`git add -A`), including deletions.
+pub fn stage_file(repo: &Path, paths: &[&str]) -> Result<()> {
+    git::require_repo(repo)?;
+    if paths.is_empty() {
+        return Err(AppError::invalid("no paths to stage"));
+    }
+    let paths = known_paths(repo, paths)?;
+    if paths.is_empty() {
+        return Err(AppError::not_found("nothing to stage"));
+    }
+    let mut args = vec!["add", "-A", "--"];
+    args.extend(paths);
+    git::run(repo, &args)?;
+    Ok(())
+}
+
+/// Unstages every change to `paths`; the working tree is untouched.
+pub fn unstage_file(repo: &Path, paths: &[&str]) -> Result<()> {
+    git::require_repo(repo)?;
+    if paths.is_empty() {
+        return Err(AppError::invalid("no paths to unstage"));
+    }
+    for path in paths {
+        target_path(repo, path)?;
+    }
+    let mut args = if git::head_sha(repo)?.is_some() {
+        vec!["reset", "-q", "--"]
+    } else {
+        vec!["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--"]
+    };
+    args.extend_from_slice(paths);
+    git::run(repo, &args)?;
     Ok(())
 }
 

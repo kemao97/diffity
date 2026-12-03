@@ -12,8 +12,10 @@ import { repoBase } from '../../hooks/use-repo';
 import { ModelPicker } from '../claude/model-picker';
 import { useRunPick, writeRepoPick, type RunPick } from '../claude/model-setting';
 import { useClaude } from '../claude/claude-runner';
+import { laneOf } from '../claude/run-queue';
 import { closeNewTask, useNewTask } from './new-task-store';
 import { branchFromTitle, startTask, titleFromPrompt, useAllTasks } from './tasks';
+import { KeyLabel } from '../../components/ui/key-label';
 
 function localBase(name: string | null, locals: Set<string>): string | null {
   if (!name) {
@@ -67,10 +69,14 @@ function NewTaskForm(props: { repoPath: string }) {
   const baseOptions = useMemo(() => (branches ?? []).filter((item) => !item.isRemote && !item.name.startsWith('diffity/')).map((item) => item.name), [branches]);
   const defaultBase = localBase(branches ? guessBaseBranch(branches, null) : null, locals);
   const effectiveBase = base ?? defaultBase ?? 'HEAD';
-  const { data: checkout } = useQuery({ queryKey: ['checkout-status', repoPath], queryFn: () => tauri.gitStatus(repoPath), staleTime: 10_000 });
-  const yourBranch = branchesReady && checkout?.branch && baseOptions.includes(checkout.branch) ? checkout.branch : null;
+  const checkoutQuery = useQuery({ queryKey: ['checkout-status', repoPath], queryFn: () => tauri.gitStatus(repoPath), staleTime: 10_000 });
+  const checkout = checkoutQuery.data;
+  const checkoutReady = useLatch(!checkoutQuery.isPending);
+  const yourBranch = branchesReady && checkoutReady && checkout?.branch && baseOptions.includes(checkout.branch) ? checkout.branch : null;
   const offerYourBranch = yourBranch !== null && yourBranch !== effectiveBase;
-  const leavesChangesBehind = yourBranch !== null && yourBranch === effectiveBase && checkout?.dirty;
+  const agentEditing = useClaude((state) => state.runs.some((run) => run.state === 'running' && run.context.repoPath === repoPath && laneOf(run.action.kind) === 'edit'));
+  const fromYourBranch = yourBranch !== null && yourBranch === effectiveBase;
+  const leavesChangesBehind = fromYourBranch && (checkout?.dirty || agentEditing);
   const title = titleFromPrompt(prompt);
   const effectiveBranch = branchEdited ? branch : branchFromTitle(title);
   const canStart = title.length > 0 && !starting && effectiveBranch.trim().length > 0 && branchesReady && setupReady;
@@ -121,7 +127,7 @@ function NewTaskForm(props: { repoPath: string }) {
       >
         <div className="flex items-baseline gap-2">
           <h3 id="new-task-title" className="text-[15px] font-semibold text-text">New task</h3>
-          <span className="text-xs text-text-muted truncate">Runs on its own branch, so your checkout stays as it is</span>
+          <span className="text-xs text-text-muted truncate">Runs on its own branch, so your copy stays as it is</span>
         </div>
         <textarea
           id="new-task-prompt"
@@ -174,11 +180,18 @@ function NewTaskForm(props: { repoPath: string }) {
             <button type="button" onClick={() => setBase(yourBranch)} className="text-text-secondary hover:text-text hover:underline underline-offset-2 cursor-pointer">
               Start from {yourBranch}
             </button>
-            , the branch your checkout is on
+            , the branch your copy is on
           </p>
         )}
         {leavesChangesBehind && (
-          <p className="-mt-1.5 text-xs text-text-muted">Starts from the last commit: your uncommitted changes stay in your checkout.</p>
+          <p className="-mt-1.5 text-xs text-text-muted">
+            {agentEditing
+              ? `Starts from the last commit on ${yourBranch}. Uncommitted edits, including what the agent is changing now, aren’t included.`
+              : 'Starts from the last commit: your uncommitted changes stay in your copy.'}
+          </p>
+        )}
+        {!checkoutReady && (
+          <Skeleton className="-mt-1.5 w-56 h-3" />
         )}
         {!setupReady && (
           <div aria-busy className="flex items-center gap-2 h-6">
@@ -214,13 +227,13 @@ function NewTaskForm(props: { repoPath: string }) {
           </div>
         )}
         <div className="flex items-center gap-2 min-w-0">
-          <ModelPicker value={pick} onChange={setPicked} className="-ml-1.5" />
+          <ModelPicker value={pick} onChange={setPicked} className="-ml-1.5 h-7 px-2.5 text-[13px]" />
           <span className="flex-1" />
           {running > 0 && <span className="text-xs text-text-muted shrink-0">{running} running</span>}
           <button type="button" onClick={closeNewTask} className={buttonGhost}>Cancel</button>
           <button type="submit" disabled={!canStart} className={buttonPrimary}>
             {starting ? 'Starting…' : 'Start task'}
-            <span className="opacity-70 text-xs">{modKey}↵</span>
+            <KeyLabel keys={`${modKey}↵`} className="opacity-70 text-xs" />
           </button>
         </div>
       </form>

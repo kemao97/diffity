@@ -13,6 +13,7 @@ import { SidebarSearch, type SearchTarget } from '../../features/code-search/sid
 import { MenuItem } from '../ui/popover';
 import { CollapseAllIcon, ExpandAllIcon } from '../ui/icon';
 import { useRestoredScroll, useViewState } from '../../lib/view-state';
+import { useUncommittedStatuses } from '../layout/diff-context-bar';
 
 interface TreeSidebarProps {
   paths: string[];
@@ -23,6 +24,8 @@ interface TreeSidebarProps {
   onFileClick: (path: string) => void;
   onDirClick: (path: string) => void;
   onOpenSearchResult: (target: SearchTarget) => void;
+  searchNote?: string;
+  readOnly?: boolean;
 }
 
 export function TreeSidebar(props: TreeSidebarProps) {
@@ -34,6 +37,8 @@ export function TreeSidebar(props: TreeSidebarProps) {
     onFileClick,
     onDirClick,
     onOpenSearchResult,
+    searchNote,
+    readOnly = false,
   } = props;
 
   const [search, setSearch] = useViewState('tree:filter', '');
@@ -123,6 +128,8 @@ export function TreeSidebar(props: TreeSidebarProps) {
   }, [setExpandedDirs]);
 
   const emptyReviewedFiles = useMemo(() => new Set<string>(), []);
+  const uncommitted = useUncommittedStatuses();
+  const statuses = readOnly ? undefined : uncommitted;
 
   return (
     <SidebarFrame view="tree">
@@ -132,6 +139,7 @@ export function TreeSidebar(props: TreeSidebarProps) {
         onFilterChange={setSearch}
         commentedToggle={{ active: effectiveCommentedOnly, count: commentedFileCount, onToggle: () => setCommentedFilesOnly((prev) => !prev) }}
         onOpenResult={onOpenSearchResult}
+        note={searchNote}
         menu={(close) => (
           <>
             <MenuItem
@@ -170,6 +178,7 @@ export function TreeSidebar(props: TreeSidebarProps) {
               reviewedFiles={emptyReviewedFiles}
               dimmedFiles={diffIgnored}
               commentCountsByFile={commentCountsByFile}
+              statuses={statuses}
               expandedDirs={effectiveExpanded}
               onToggleDir={handleExpandDir}
               onCollapseDir={handleCollapseDir}
